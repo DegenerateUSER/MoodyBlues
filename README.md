@@ -447,6 +447,31 @@ python test_phase3.py
 
 ---
 
+## Troubleshooting
+
+If you encounter errors during setup or runtime:
+
+1. **Run the health check script:**
+   ```bash
+   python check_health.py
+   ```
+
+2. **Common issues:**
+   - **Supabase connection errors** → See [FIX_SUPABASE.md](FIX_SUPABASE.md)
+   - **Other errors and warnings** → See [TROUBLESHOOTING.md](TROUBLESHOOTING.md)
+   - **Azure CLI warnings** → Non-critical, verify with `az account show`
+   - **Groq rate limits** → Wait for automatic retry or reduce request frequency
+
+3. **Quick fixes:**
+   - Verify all environment variables: `grep -E "^[A-Z_]+=" .env`
+   - Check Supabase project status at [supabase.com](https://supabase.com)
+   - Confirm Azure login: `az login`
+   - Reinstall dependencies: `pip install -r requirements.txt`
+
+The application can run with limited functionality even if Supabase is unavailable (voice interface and Azure tools continue to work).
+
+---
+
 ## Roadmap
 
 | Phase | Status | Description |

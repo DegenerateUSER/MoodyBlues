@@ -53,7 +53,25 @@ app = FastAPI(title="MoodyBlues", version="0.2.0")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 # Supabase client for settings / activity_log tables
-_supabase = create_client(settings.SUPABASE_URL, settings.SUPABASE_KEY)
+# Validate connection at startup
+_supabase = None
+_supabase_available = False
+
+try:
+    if not settings.SUPABASE_URL or not settings.SUPABASE_KEY:
+        logger.warning("Supabase credentials not configured - memory features disabled")
+    else:
+        _supabase = create_client(settings.SUPABASE_URL, settings.SUPABASE_KEY)
+        # Test connection
+        _supabase.table("users").select("id").limit(1).execute()
+        _supabase_available = True
+        logger.info("✓ Supabase connection established")
+except Exception as e:
+    logger.error(f"✗ Supabase connection failed: {e}")
+    logger.error("  → Memory and conversation history features will be disabled")
+    logger.error(f"  → Check SUPABASE_URL in .env: {settings.SUPABASE_URL[:40]}...")
+    _supabase = None
+    _supabase_available = False
 
 
 class SettingsPayload(BaseModel):
@@ -72,6 +90,9 @@ async def _log_activity(
     metadata: dict | None = None,
 ) -> None:
     """Insert a row into activity_log (fire-and-forget, errors logged)."""
+    if not _supabase_available or not _supabase:
+        return  # Silently skip if Supabase is not available
+
     try:
         _supabase.table("activity_log").insert({
             "session_id": session_id,
@@ -81,7 +102,10 @@ async def _log_activity(
             "metadata": metadata or {},
         }).execute()
     except Exception as e:
-        logger.error(f"activity_log insert failed: {e}")
+        # Only log once per session to avoid spam
+        if not hasattr(_log_activity, '_error_logged'):
+            logger.warning(f"Activity logging disabled due to connection error: {e}")
+            _log_activity._error_logged = True
 
 
 # ──────────────────────────── REST Endpoints ────────────────────────────
@@ -213,6 +237,12 @@ async def delete_knowledge(doc_id: str):
 @app.get("/api/settings")
 async def get_settings_endpoint():
     """Read all agent settings and return as a flat JSON object."""
+    if not _supabase_available or not _supabase:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "Supabase connection unavailable - settings feature disabled"}
+        )
+
     try:
         result = _supabase.table("agent_settings").select("key, value").execute()
         out: dict = {}
@@ -236,6 +266,12 @@ async def get_settings_endpoint():
 @app.put("/api/settings")
 async def update_settings_endpoint(payload: SettingsPayload):
     """Upsert agent settings from the dashboard."""
+    if not _supabase_available or not _supabase:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "Supabase connection unavailable - settings feature disabled"}
+        )
+
     try:
         items = payload.model_dump()
         for key, value in items.items():
@@ -264,6 +300,12 @@ async def list_conversations(
     search: Optional[str] = Query(None),
 ):
     """Return paginated activity log entries with optional full-text search."""
+    if not _supabase_available or not _supabase:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "Supabase connection unavailable - conversation logs feature disabled"}
+        )
+
     try:
         offset = (page - 1) * page_size
         query = _supabase.table("activity_log").select("*", count="exact")
@@ -327,46 +369,50 @@ async def websocket_endpoint(ws: WebSocket):
     # ── Initialize persistent memory ──
     # Session ID from query param or generate a new one
     session_id = ws.query_params.get("session_id", str(uuid.uuid4()))
-    try:
-        memory = SupabaseMemory(session_id)
-        await memory.initialize()
 
-        # Set the active memory so tools can access it
-        set_active_memory(memory)
+    if _supabase_available:
+        try:
+            memory = SupabaseMemory(session_id)
+            await memory.initialize()
 
-        # Load preferences and inject into conversation context
-        prefs = await memory.get_all_preferences()
-        prefs_text = memory.format_preferences_for_prompt(prefs)
-        conv_count = await memory.get_conversation_count()
-        history_note = (
-            f"This user has {conv_count} previous messages in their conversation history."
-            if conv_count > 0
-            else "This is a new user with no conversation history."
-        )
+            # Set the active memory so tools can access it
+            set_active_memory(memory)
 
-        # Load recent conversation history for context continuity
-        if conv_count > 0:
-            recent_msgs = await memory.get_recent_conversations(limit=10)
-            if recent_msgs:
-                conversation_messages.extend(recent_msgs)
-                logger.info(f"Loaded {len(recent_msgs)} messages from history")
-
-        logger.info(
-            f"Memory initialized: session={session_id}, "
-            f"prefs={len(prefs)}, history={conv_count}"
-        )
-
-        # Set session context for the agent's system prompt
-        if prefs_text or history_note:
-            ctx = SESSION_CONTEXT_TEMPLATE.format(
-                preferences=prefs_text, history_note=history_note
+            # Load preferences and inject into conversation context
+            prefs = await memory.get_all_preferences()
+            prefs_text = memory.format_preferences_for_prompt(prefs)
+            conv_count = await memory.get_conversation_count()
+            history_note = (
+                f"This user has {conv_count} previous messages in their conversation history."
+                if conv_count > 0
+                else "This is a new user with no conversation history."
             )
-            set_session_context(ctx)
 
-    except Exception as e:
-        logger.error(f"Memory init failed (non-fatal): {e}")
-        prefs_text = ""
-        history_note = ""
+            # Load recent conversation history for context continuity
+            if conv_count > 0:
+                recent_msgs = await memory.get_recent_conversations(limit=10)
+                if recent_msgs:
+                    conversation_messages.extend(recent_msgs)
+                    logger.info(f"Loaded {len(recent_msgs)} messages from history")
+
+            logger.info(
+                f"Memory initialized: session={session_id}, "
+                f"prefs={len(prefs)}, history={conv_count}"
+            )
+
+            # Set session context for the agent's system prompt
+            if prefs_text or history_note:
+                ctx = SESSION_CONTEXT_TEMPLATE.format(
+                    preferences=prefs_text, history_note=history_note
+                )
+                set_session_context(ctx)
+
+        except Exception as e:
+            logger.warning(f"Memory init failed (non-fatal): {e}")
+            memory = None
+            set_session_context("")
+    else:
+        logger.info("Supabase unavailable - running without persistent memory")
         set_session_context("")
 
     async def send_json(data: dict):
