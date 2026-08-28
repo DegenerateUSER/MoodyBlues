@@ -5,7 +5,7 @@ import {
   HiOutlineBookOpen,
   HiOutlineClipboardDocumentList,
 } from 'react-icons/hi2'
-import { useAuth } from '../AuthContext'
+import { useAuth } from '../auth'
 
 const navItems = [
   { to: '/', icon: HiOutlineChatBubbleLeftRight, label: 'Chat' },

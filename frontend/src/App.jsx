@@ -5,7 +5,7 @@ import SettingsPage from './pages/SettingsPage'
 import KnowledgePage from './pages/KnowledgePage'
 import LogsPage from './pages/LogsPage'
 import AuthPage from './pages/AuthPage'
-import { useAuth } from './AuthContext'
+import { useAuth } from './auth'
 
 export default function App() {
   const { session, loading } = useAuth()

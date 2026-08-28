@@ -8,7 +8,11 @@ export default function useWebSocket() {
   const wsRef = useRef(null)
   const connectRef = useRef(null)
   const reconnectRef = useRef(null)
+  const heartbeatRef = useRef(null)
+  const approvalTimerRef = useRef(null)
   const shouldReconnectRef = useRef(true)
+  const connectingRef = useRef(false)
+  const reconnectAttemptsRef = useRef(0)
   const generationRef = useRef(0)
   const captureContextRef = useRef(null)
   const playbackContextRef = useRef(null)
@@ -68,14 +72,27 @@ export default function useWebSocket() {
     if (!playback?.sourceBuffer || playback.sourceBuffer.updating) return
     if (playback.queue.length) {
       playback.sourceBuffer.appendBuffer(playback.queue.shift())
-      playback.audio.play().catch(() => {})
+      playback.audio.play().catch((error) => {
+        if (
+          playbackRef.current === playback &&
+          !playback.playErrorShown
+        ) {
+          playback.playErrorShown = true
+          addMessage(
+            'error',
+            error.name === 'NotAllowedError'
+              ? 'Browser blocked audio. Click the mic or page, then try again.'
+              : 'Audio playback failed',
+          )
+        }
+      })
     } else if (
       playback.ended &&
       playback.mediaSource.readyState === 'open'
     ) {
       playback.mediaSource.endOfStream()
     }
-  }, [])
+  }, [addMessage])
 
   const startPlaybackStream = useCallback(() => {
     stopPlayback(false)
@@ -147,7 +164,9 @@ export default function useWebSocket() {
         playbackContextRef.current ||
         (playbackContextRef.current = new AudioContext())
       await context.resume()
+      if (playbackRef.current !== playback) return
       const decoded = await context.decodeAudioData(combined.buffer)
+      if (playbackRef.current !== playback) return
       const source = context.createBufferSource()
       source.buffer = decoded
       source.connect(context.destination)
@@ -181,11 +200,31 @@ export default function useWebSocket() {
         case 'audio_cancel':
           stopPlayback()
           break
-        case 'approval_required':
-          setPendingApproval(data)
+        case 'approval_required': {
+          clearTimeout(approvalTimerRef.current)
+          setPendingApproval({ ...data, submitting: false })
+          const expiresIn = Math.max(0, new Date(data.expires_at).getTime() - Date.now())
+          approvalTimerRef.current = setTimeout(() => {
+            setPendingApproval(null)
+            addMessage('error', 'Azure approval expired')
+          }, expiresIn)
           break
+        }
         case 'approval_result':
+          clearTimeout(approvalTimerRef.current)
           setPendingApproval(null)
+          if (['rejected', 'expired', 'cancelled'].includes(data.status)) {
+            addMessage(
+              data.status === 'expired' ? 'error' : 'system',
+              data.status === 'expired'
+                ? 'Azure approval expired'
+                : data.status === 'cancelled'
+                  ? 'Azure approval cancelled'
+                  : 'Azure operation rejected',
+            )
+          } else if (data.status === 'busy') {
+            addMessage('error', data.message || 'Azure operation capacity is full')
+          }
           break
         case 'cleared':
           setMessages([])
@@ -202,6 +241,12 @@ export default function useWebSocket() {
   )
 
   const stopMic = useCallback(() => {
+    if (
+      speechActiveRef.current &&
+      wsRef.current?.readyState === WebSocket.OPEN
+    ) {
+      wsRef.current.send(JSON.stringify({ type: 'discard_audio' }))
+    }
     workletRef.current?.port?.close()
     workletRef.current?.disconnect()
     mediaSourceRef.current?.disconnect()
@@ -219,16 +264,24 @@ export default function useWebSocket() {
 
   const connect = useCallback(async () => {
     if (
+      connectingRef.current ||
       wsRef.current?.readyState === WebSocket.OPEN ||
       wsRef.current?.readyState === WebSocket.CONNECTING
     ) {
       return
     }
+    connectingRef.current = true
     shouldReconnectRef.current = true
     updateStatus('connecting')
     const generation = ++generationRef.current
     try {
       const session = await authenticatedSession()
+      if (
+        generation !== generationRef.current ||
+        !shouldReconnectRef.current
+      ) {
+        return
+      }
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
       const url = new URL(`${protocol}//${window.location.host}/ws`)
       url.searchParams.set('tenant_id', tenantFor(session))
@@ -238,7 +291,14 @@ export default function useWebSocket() {
       socket.onopen = () => {
         if (generation !== generationRef.current) return
         setIsConnected(true)
+        reconnectAttemptsRef.current = 0
         updateStatus('listening')
+        clearInterval(heartbeatRef.current)
+        heartbeatRef.current = setInterval(() => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'ping' }))
+          }
+        }, 60_000)
       }
       socket.onmessage = (event) => {
         if (generation !== generationRef.current) return
@@ -256,7 +316,10 @@ export default function useWebSocket() {
       }
       socket.onclose = (event) => {
         if (generation !== generationRef.current) return
+        if (wsRef.current === socket) wsRef.current = null
         setIsConnected(false)
+        setPendingApproval(null)
+        clearInterval(heartbeatRef.current)
         stopMic()
         stopPlayback()
         updateStatus('disconnected')
@@ -264,13 +327,25 @@ export default function useWebSocket() {
           shouldReconnectRef.current &&
           [1006, 1012, 4401].includes(event.code)
         ) {
-          clearTimeout(reconnectRef.current)
-          reconnectRef.current = setTimeout(() => connectRef.current?.(), 1000)
+          const attempt = reconnectAttemptsRef.current
+          if (attempt < 5) {
+            reconnectAttemptsRef.current += 1
+            const delay = Math.min(30_000, 1_000 * 2 ** attempt)
+            clearTimeout(reconnectRef.current)
+            reconnectRef.current = setTimeout(
+              () => connectRef.current?.(),
+              delay + Math.random() * 500,
+            )
+          } else {
+            addMessage('error', 'Connection retry limit reached')
+          }
         }
       }
     } catch (error) {
       addMessage('error', error.message || 'Authentication failed')
       updateStatus('disconnected')
+    } finally {
+      if (generation === generationRef.current) connectingRef.current = false
     }
   }, [
     addMessage,
@@ -361,7 +436,15 @@ export default function useWebSocket() {
   }, [])
 
   const decideApproval = useCallback((approve) => {
-    if (!pendingApproval || wsRef.current?.readyState !== WebSocket.OPEN) return
+    if (
+      !pendingApproval ||
+      pendingApproval.submitting ||
+      wsRef.current?.readyState !== WebSocket.OPEN
+    ) {
+      return
+    }
+    clearTimeout(approvalTimerRef.current)
+    setPendingApproval((current) => ({ ...current, submitting: true }))
     wsRef.current.send(
       JSON.stringify({
         type: 'approval_decision',
@@ -373,12 +456,16 @@ export default function useWebSocket() {
 
   const disconnect = useCallback(() => {
     shouldReconnectRef.current = false
+    connectingRef.current = false
     clearTimeout(reconnectRef.current)
+    clearInterval(heartbeatRef.current)
+    clearTimeout(approvalTimerRef.current)
     generationRef.current += 1
     stopMic()
     stopPlayback()
     wsRef.current?.close()
     wsRef.current = null
+    setPendingApproval(null)
     setIsConnected(false)
     updateStatus('disconnected')
   }, [stopMic, stopPlayback, updateStatus])

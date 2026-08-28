@@ -25,11 +25,6 @@ export const getTools = () => api.get('/tools')
 
 // ──────────────── Tenant ────────────────
 export const getTenant = () => api.get('/tenant')
-export const updateTenant = (tenant) =>
-  api.put('/tenant', {
-    ...tenant,
-    azure_subscription_id: tenant.azure_subscription_id || null,
-  })
 
 // ──────────────── Knowledge Base ────────────────
 export const getKnowledge = () => api.get('/knowledge')

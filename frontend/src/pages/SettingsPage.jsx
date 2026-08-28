@@ -4,7 +4,6 @@ import {
   getSettings,
   updateSettings,
   getTenant,
-  updateTenant,
   getVoices,
   getTools,
 } from '../api'
@@ -63,9 +62,7 @@ export default function SettingsPage() {
     setSaved(false)
     setError(null)
     try {
-      const requests = [updateSettings(settings)]
-      if (role === 'owner') requests.push(updateTenant(tenant))
-      await Promise.all(requests)
+      await updateSettings(settings)
       setSaved(true)
       setTimeout(() => setSaved(false), 3000)
     } catch (e) {
@@ -250,31 +247,16 @@ export default function SettingsPage() {
             className="input input-bordered w-full"
             value={tenant.azure_subscription_id || ''}
             placeholder="Azure subscription UUID"
-            disabled={role !== 'owner'}
-            onChange={(event) =>
-              setTenant((current) => ({
-                ...current,
-                azure_subscription_id: event.target.value,
-              }))
-            }
+            disabled
           />
           <textarea
             className="textarea textarea-bordered w-full h-24 font-mono text-sm"
             value={(tenant.allowed_resource_groups || []).join('\n')}
             placeholder={'One allowed resource group per line\nUse * only intentionally'}
-            disabled={role !== 'owner'}
-            onChange={(event) =>
-              setTenant((current) => ({
-                ...current,
-                allowed_resource_groups: event.target.value
-                  .split('\n')
-                  .map((value) => value.trim())
-                  .filter(Boolean),
-              }))
-            }
+            disabled
           />
           <p className="text-xs text-base-content/50">
-            Empty denies Azure access. Only owners can change tenant scope.
+            Empty denies Azure access. Platform operations controls this scope.
           </p>
         </div>
       </div>

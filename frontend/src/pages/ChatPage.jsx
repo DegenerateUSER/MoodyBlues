@@ -98,15 +98,17 @@ export default function ChatPage() {
             </div>
             <button
               className="btn btn-sm btn-ghost"
+              disabled={pendingApproval.submitting}
               onClick={() => decideApproval(false)}
             >
               Reject
             </button>
             <button
               className="btn btn-sm btn-error"
+              disabled={pendingApproval.submitting}
               onClick={() => decideApproval(true)}
             >
-              Approve
+              {pendingApproval.submitting ? 'Submitting…' : 'Approve'}
             </button>
           </div>
         )}

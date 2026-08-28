@@ -38,6 +38,8 @@ export default function LogsPage() {
   }, [page, search])
 
   useEffect(() => {
+    // External API state is intentionally synchronized after filter changes.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     loadLogs()
   }, [loadLogs])
 
@@ -57,6 +59,7 @@ export default function LogsPage() {
             userMessage: null,
             assistantMessage: null,
             tools: [],
+            systems: [],
             timestamp: entry.created_at,
           })
         }
@@ -65,6 +68,8 @@ export default function LogsPage() {
         else if (entry.role === 'assistant') turn.assistantMessage = entry.content
         else if (entry.role === 'tool') {
           turn.tools.push({ name: entry.tool_name, content: entry.content })
+        } else if (entry.role === 'system') {
+          turn.systems.push(entry.content)
         }
         return turns
       }, new Map())
@@ -139,7 +144,10 @@ export default function LogsPage() {
                 >
                   <div className="flex-1 min-w-0">
                     <div className="text-sm font-medium truncate">
-                      {entry.userMessage || '(assistant message)'}
+                      {entry.userMessage ||
+                        entry.assistantMessage ||
+                        entry.systems[0] ||
+                        '(system event)'}
                     </div>
                     {entry.assistantMessage && (
                       <div className="text-xs text-base-content/50 mt-1 truncate">
@@ -195,6 +203,14 @@ export default function LogsPage() {
                         <div className="text-sm whitespace-pre-wrap font-mono">
                           {tool.content}
                         </div>
+                      </div>
+                    ))}
+                    {entry.systems.map((message, index) => (
+                      <div key={`system-${index}`}>
+                        <div className="text-xs font-medium text-base-content/50 mb-1">
+                          System
+                        </div>
+                        <div className="text-sm whitespace-pre-wrap">{message}</div>
                       </div>
                     ))}
                   </div>
