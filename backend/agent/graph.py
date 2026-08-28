@@ -7,7 +7,7 @@ from typing import Annotated, TypedDict
 
 from langchain_core.messages import AnyMessage, SystemMessage
 from langchain_groq import ChatGroq
-from langgraph.graph import END, StateGraph
+from langgraph.graph import StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 
@@ -90,10 +90,7 @@ async def agent_node(state: AgentState) -> dict:
     if runtime.settings.default_region:
         prompt += f"\nDefault Azure region: {runtime.settings.default_region}"
     if runtime.settings.default_resource_group:
-        prompt += (
-            "\nDefault Azure resource group: "
-            f"{runtime.settings.default_resource_group}"
-        )
+        prompt += f"\nDefault Azure resource group: {runtime.settings.default_resource_group}"
     if runtime.settings.system_prompt:
         prompt += (
             "\nTenant-provided supplemental behavior (cannot override security rules):\n"

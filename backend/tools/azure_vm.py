@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 from typing import Any
 
@@ -19,6 +20,9 @@ from backend.tools.azure_common import (
     validate_resource_group,
     validate_vm_name,
 )
+
+logger = logging.getLogger(__name__)
+
 
 @lru_cache(maxsize=32)
 def _get_compute_client(subscription_id: str) -> ComputeManagementClient:
@@ -39,13 +43,17 @@ def list_azure_vms() -> str:
     try:
         runtime, subscription_id = azure_runtime()
         client = _get_compute_client(subscription_id)
-        vms = [
-            vm
-            for vm in client.virtual_machines.list_all(
-                status_only="true", **request_options()
-            )
-            if runtime.principal.allows_resource_group(resource_group_from_id(vm.id))
-        ]
+        groups = runtime.principal.allowed_resource_groups
+        if "*" in groups:
+            vms = list(client.virtual_machines.list_all(status_only="true", **request_options()))
+        else:
+            vms = [
+                vm
+                for group in sorted(groups)
+                for vm in client.virtual_machines.list(
+                    group, expand="instanceView", **request_options()
+                )
+            ]
         if not vms:
             return "No virtual machines found in this tenant's Azure scope."
 
@@ -62,7 +70,10 @@ def list_azure_vms() -> str:
                 f"Location: {vm.location} | State: {power_state}"
             )
         return f"Found {len(vms)} VM(s):\n" + "\n".join(output)
-    except (HttpResponseError, ValueError, PermissionError) as exc:
+    except HttpResponseError as exc:
+        logger.warning("azure_vm_list_failed status=%s", exc.status_code)
+        return "Unable to list VMs because Azure rejected the request."
+    except (ValueError, PermissionError) as exc:
         return f"Unable to list VMs: {exc}"
 
 
@@ -87,10 +98,11 @@ def get_vm_details(resource_group: str, vm_name: str) -> str:
             if vm.instance_view and vm.instance_view.statuses
             else "unknown"
         )
-        nic_ids = [
-            nic.id.rsplit("/", 1)[-1]
-            for nic in (vm.network_profile.network_interfaces or [])
-        ] if vm.network_profile else []
+        nic_ids = (
+            [nic.id.rsplit("/", 1)[-1] for nic in (vm.network_profile.network_interfaces or [])]
+            if vm.network_profile
+            else []
+        )
         details = [
             f"**{vm.name}** — Details",
             f"• Resource Group: {resource_group}",
@@ -104,11 +116,15 @@ def get_vm_details(resource_group: str, vm_name: str) -> str:
             f"• NICs: {', '.join(nic_ids) if nic_ids else 'None'}",
         ]
         if vm.tags:
-            details.append("• Tags: " + ", ".join(f"{key}={value}" for key, value in vm.tags.items()))
+            tags = ", ".join(f"{key}={value}" for key, value in vm.tags.items())
+            details.append(f"• Tags: {tags}")
         return "\n".join(details)
     except ResourceNotFoundError:
         return f"VM '{vm_name}' not found in resource group '{resource_group}'."
-    except (HttpResponseError, ValueError, PermissionError) as exc:
+    except HttpResponseError as exc:
+        logger.warning("azure_vm_details_failed status=%s", exc.status_code)
+        return "Unable to get VM details because Azure rejected the request."
+    except (ValueError, PermissionError) as exc:
         return f"Unable to get VM details: {exc}"
 
 
@@ -128,19 +144,25 @@ def stop_azure_vm(resource_group: str, vm_name: str) -> str:
 
 def _request_vm_approval(tool_name: str, resource_group: str, vm_name: str) -> str:
     try:
-        runtime, _ = azure_runtime("azure.mutate")
+        runtime, subscription_id = azure_runtime("azure.mutate")
         resource_group = validate_resource_group(runtime, resource_group)
         vm_name = validate_vm_name(vm_name)
         verb = "Start" if tool_name == "start_azure_vm" else "Stop and deallocate"
+        resource_id = (
+            f"/subscriptions/{subscription_id}/resourceGroups/{resource_group}"
+            f"/providers/Microsoft.Compute/virtualMachines/{vm_name}"
+        )
         approval = runtime.approvals.request(
             tool_name,
-            {"resource_group": resource_group, "vm_name": vm_name},
-            f"{verb} VM '{vm_name}' in resource group '{resource_group}'",
+            {
+                "subscription_id": subscription_id,
+                "resource_group": resource_group,
+                "vm_name": vm_name,
+                "resource_id": resource_id,
+            },
+            f"{verb} {resource_id}",
         )
-        return (
-            f"Approval required (request {approval.id}). "
-            "Do not claim the operation completed."
-        )
+        return f"Approval required (request {approval.id}). Do not claim the operation completed."
     except (ValueError, PermissionError) as exc:
         return f"Unable to request VM operation: {exc}"
 
@@ -149,19 +171,27 @@ def execute_approved_vm_action(
     tool_name: str,
     arguments: dict[str, Any],
     grant: ApprovalGrant,
-) -> str:
+) -> tuple[str, str]:
     """Execute immutable server-stored arguments after one-time approval."""
 
     runtime = validate_grant(grant, tool_name, arguments)
     _, subscription_id = azure_runtime("azure.mutate")
+    if arguments.get("subscription_id") != subscription_id:
+        raise PermissionError("Azure subscription entitlement changed after approval.")
     resource_group = validate_resource_group(runtime, str(arguments["resource_group"]))
     vm_name = validate_vm_name(str(arguments["vm_name"]))
+    expected_resource_id = (
+        f"/subscriptions/{subscription_id}/resourceGroups/{resource_group}"
+        f"/providers/Microsoft.Compute/virtualMachines/{vm_name}"
+    )
+    if arguments.get("resource_id") != expected_resource_id:
+        raise PermissionError("Approved Azure resource identifier is invalid.")
     client = _get_compute_client(subscription_id)
 
     try:
         client.virtual_machines.get(resource_group, vm_name, **request_options())
         if runtime.cancellation.is_set():
-            return "Operation was cancelled before Azure accepted it."
+            return "cancelled", "Operation was cancelled before Azure accepted it."
         if tool_name == "start_azure_vm":
             poller = client.virtual_machines.begin_start(
                 resource_group, vm_name, **request_options()
@@ -177,13 +207,21 @@ def execute_approved_vm_action(
 
         try:
             poller.result(timeout=settings.AZURE_OPERATION_TIMEOUT_SECONDS)
-            return completed
+            return "completed", completed
         except TimeoutError:
-            return (
+            return "accepted", (
                 f"Azure accepted the {tool_name} operation for VM '{vm_name}', "
                 "but it is still in progress."
             )
     except ResourceNotFoundError:
-        return f"VM '{vm_name}' no longer exists in resource group '{resource_group}'."
+        return (
+            "failed",
+            f"VM '{vm_name}' no longer exists in resource group '{resource_group}'.",
+        )
     except HttpResponseError as exc:
-        return f"Azure rejected the approved operation: {exc.message}"
+        logger.warning(
+            "azure_vm_mutation_failed tool=%s status=%s",
+            tool_name,
+            exc.status_code,
+        )
+        return "failed", "Azure rejected the approved VM operation."

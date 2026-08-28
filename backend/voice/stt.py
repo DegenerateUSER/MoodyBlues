@@ -8,7 +8,7 @@ audio buffers when the user stops speaking.
 
 import io
 import logging
-import random
+import secrets
 import threading
 import time
 import wave
@@ -114,12 +114,12 @@ def transcribe_audio(
             error_msg = str(e).casefold()
             status_code = getattr(e, "status_code", None)
             is_transient = status_code in {408, 429, 500, 502, 503, 504} or any(
-                kw in error_msg
-                for kw in ["disconnect", "timeout", "connection", "reset", "eof"]
+                kw in error_msg for kw in ["disconnect", "timeout", "connection", "reset", "eof"]
             )
 
             if is_transient and attempt < MAX_RETRIES:
-                wait = random.uniform(0, RETRY_DELAY * (2**attempt))
+                max_delay_ms = int(RETRY_DELAY * (2**attempt) * 1000)
+                wait = secrets.randbelow(max_delay_ms + 1) / 1000
                 logger.warning(
                     f"Deepgram transient error (attempt {attempt + 1}/{MAX_RETRIES + 1}): {e}. "
                     f"Retrying in {wait}s..."
@@ -132,4 +132,6 @@ def transcribe_audio(
             else:
                 break
 
-    raise RuntimeError(f"Deepgram transcription failed after {MAX_RETRIES + 1} attempts: {last_error}")
+    raise RuntimeError(
+        f"Deepgram transcription failed after {MAX_RETRIES + 1} attempts: {last_error}"
+    )

@@ -48,14 +48,13 @@ class KnowledgeBase:
                     self._embedder = await asyncio.to_thread(
                         TextEmbedding,
                         model_name="sentence-transformers/all-MiniLM-L6-v2",
+                        cache_dir=str(self._config.EMBEDDING_CACHE_DIR),
                     )
         return self._embedder
 
     async def _embed(self, texts: list[str]) -> list[list[float]]:
         model = await self._embedding_model()
-        return await asyncio.to_thread(
-            lambda: [vector.tolist() for vector in model.embed(texts)]
-        )
+        return await asyncio.to_thread(lambda: [vector.tolist() for vector in model.embed(texts)])
 
     async def upload_document(
         self,
@@ -79,28 +78,22 @@ class KnowledgeBase:
         client = self._db.client
         if not client:
             raise RuntimeError("database unavailable")
-        existing = await self._db.run(
-            lambda: client.table("knowledge_documents")
-            .select("id", count="exact")
-            .eq("tenant_id", str(tenant_id))
-            .execute()
-        )
-        if (existing.count or 0) >= self._config.MAX_KNOWLEDGE_DOCUMENTS:
-            raise ValueError("Tenant knowledge document quota reached.")
-
         async with self._index_lock:
-            await self._db.run(
-                lambda: client.table("knowledge_documents").insert(
+            reservation = await self._db.run(
+                lambda: client.rpc(
+                    "reserve_knowledge_document",
                     {
-                        "id": str(document_id),
-                        "tenant_id": str(tenant_id),
-                        "filename": filename,
-                        "file_type": extension,
-                        "chunk_count": len(chunks),
-                        "status": "indexing",
-                    }
+                        "document_id": str(document_id),
+                        "document_tenant_id": str(tenant_id),
+                        "document_filename": filename,
+                        "document_file_type": extension,
+                        "document_chunk_count": len(chunks),
+                        "maximum_documents": self._config.MAX_KNOWLEDGE_DOCUMENTS,
+                    },
                 ).execute()
             )
+            if reservation.data is not True:
+                raise ValueError("Tenant knowledge document quota reached.")
             try:
                 embeddings = await self._embed(chunks)
                 rows = [
@@ -111,32 +104,42 @@ class KnowledgeBase:
                         "content": chunk,
                         "embedding": embedding,
                     }
-                    for index, (chunk, embedding) in enumerate(zip(chunks, embeddings))
+                    for index, (chunk, embedding) in enumerate(zip(chunks, embeddings, strict=True))
                 ]
                 for offset in range(0, len(rows), 100):
                     batch = rows[offset : offset + 100]
                     await self._db.run(
-                        lambda batch=batch: client.table("knowledge_chunks")
-                        .insert(batch)
-                        .execute()
+                        lambda batch=batch: client.table("knowledge_chunks").insert(batch).execute()
                     )
                 await self._db.run(
-                    lambda: client.table("knowledge_documents")
-                    .update({"status": "ready"})
-                    .eq("tenant_id", str(tenant_id))
-                    .eq("id", str(document_id))
-                    .execute()
+                    lambda: (
+                        client.table("knowledge_documents")
+                        .update({"status": "ready"})
+                        .eq("tenant_id", str(tenant_id))
+                        .eq("id", str(document_id))
+                        .execute()
+                    )
                 )
+            except asyncio.CancelledError:
+                await asyncio.shield(self._delete_partial(tenant_id, document_id))
+                raise
             except Exception:
-                await self._db.run(
-                    lambda: client.table("knowledge_documents")
+                await self._delete_partial(tenant_id, document_id)
+                raise
+        return document_id
+
+    async def _delete_partial(self, tenant_id: UUID, document_id: UUID) -> None:
+        client = self._db.client
+        if client:
+            await self._db.run(
+                lambda: (
+                    client.table("knowledge_documents")
                     .delete()
                     .eq("tenant_id", str(tenant_id))
                     .eq("id", str(document_id))
                     .execute()
                 )
-                raise
-        return document_id
+            )
 
     async def search(self, tenant_id: UUID, query: str, limit: int = 3) -> list[dict]:
         if not query:
@@ -172,12 +175,14 @@ class KnowledgeBase:
         if not client:
             raise RuntimeError("database unavailable")
         result = await self._db.run(
-            lambda: client.table("knowledge_documents")
-            .select("id,filename,file_type,chunk_count,created_at")
-            .eq("tenant_id", str(tenant_id))
-            .eq("status", "ready")
-            .order("created_at", desc=True)
-            .execute()
+            lambda: (
+                client.table("knowledge_documents")
+                .select("id,filename,file_type,chunk_count,created_at")
+                .eq("tenant_id", str(tenant_id))
+                .eq("status", "ready")
+                .order("created_at", desc=True)
+                .execute()
+            )
         )
         return [
             {
@@ -195,11 +200,13 @@ class KnowledgeBase:
         if not client:
             raise RuntimeError("database unavailable")
         result = await self._db.run(
-            lambda: client.table("knowledge_documents")
-            .delete()
-            .eq("tenant_id", str(tenant_id))
-            .eq("id", str(document_id))
-            .execute()
+            lambda: (
+                client.table("knowledge_documents")
+                .delete()
+                .eq("tenant_id", str(tenant_id))
+                .eq("id", str(document_id))
+                .execute()
+            )
         )
         return bool(result.data)
 

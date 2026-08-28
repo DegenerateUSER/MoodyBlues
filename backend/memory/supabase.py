@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from langchain_core.messages import AIMessage, HumanMessage
 
@@ -115,7 +115,7 @@ class SupabaseMemory:
             "user_id": str(self._principal.user_id),
             "key": key,
             "value": value,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(UTC).isoformat(),
         }
         await self._db.run(
             lambda: (

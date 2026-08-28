@@ -70,13 +70,8 @@ class Settings:
     TURN_TIMEOUT_SECONDS: float = field(
         default_factory=lambda: float(os.getenv("TURN_TIMEOUT_SECONDS", "120"))
     )
-    TTS_VOICE: str = field(
-        default_factory=lambda: os.getenv("TTS_VOICE", "en-US-AriaNeural")
-    )
+    TTS_VOICE: str = field(default_factory=lambda: os.getenv("TTS_VOICE", "en-US-AriaNeural"))
 
-    AZURE_SUBSCRIPTION_ID: str = field(
-        default_factory=lambda: os.getenv("AZURE_SUBSCRIPTION_ID", "")
-    )
     AZURE_AUTH_METHOD: str = field(
         default_factory=lambda: os.getenv(
             "AZURE_AUTH_METHOD",
@@ -104,6 +99,11 @@ class Settings:
     MAX_KNOWLEDGE_DOCUMENTS: int = field(
         default_factory=lambda: int(os.getenv("MAX_KNOWLEDGE_DOCUMENTS", "100"))
     )
+    EMBEDDING_CACHE_DIR: Path = field(
+        default_factory=lambda: Path(
+            os.getenv("EMBEDDING_CACHE_DIR", str(ROOT_DIR / ".cache" / "fastembed"))
+        )
+    )
     MAX_HISTORY_MESSAGES: int = field(
         default_factory=lambda: int(os.getenv("MAX_HISTORY_MESSAGES", "100"))
     )
@@ -121,16 +121,12 @@ class Settings:
     @property
     def jwks_url(self) -> str:
         return self.OIDC_JWKS_URL or (
-            f"{self.SUPABASE_URL}/auth/v1/.well-known/jwks.json"
-            if self.SUPABASE_URL
-            else ""
+            f"{self.SUPABASE_URL}/auth/v1/.well-known/jwks.json" if self.SUPABASE_URL else ""
         )
 
     @property
     def issuer(self) -> str:
-        return self.OIDC_ISSUER or (
-            f"{self.SUPABASE_URL}/auth/v1" if self.SUPABASE_URL else ""
-        )
+        return self.OIDC_ISSUER or (f"{self.SUPABASE_URL}/auth/v1" if self.SUPABASE_URL else "")
 
     def validation_errors(self) -> list[str]:
         required = {

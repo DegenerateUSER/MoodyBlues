@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import sys
 
 from backend.config import settings
@@ -38,15 +39,25 @@ async def main() -> int:
         print("✓ Azure workload identity mode selected")
     else:
         try:
-            import subprocess
-
-            result = subprocess.run(
-                ["az", "account", "show", "--output", "none"],
-                check=False,
-                capture_output=True,
-                timeout=10,
+            executable = shutil.which("az")
+            if not executable:
+                raise FileNotFoundError("Azure CLI is not installed")
+            process = await asyncio.create_subprocess_exec(
+                executable,
+                "account",
+                "show",
+                "--output",
+                "none",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
             )
-            if result.returncode:
+            try:
+                await asyncio.wait_for(process.communicate(), timeout=10)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+                raise
+            if process.returncode:
                 raise RuntimeError("Azure CLI is not authenticated")
             print("✓ Azure CLI authentication")
         except Exception as exc:

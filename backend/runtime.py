@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
-from typing import Any, Iterator, Mapping
+from typing import Any
 from uuid import UUID, uuid4
 
 from backend.auth import Principal
@@ -25,15 +26,13 @@ class AgentSettings:
     disabled_tools: frozenset[str]
 
     @classmethod
-    def from_dict(cls, values: Mapping[str, Any]) -> "AgentSettings":
+    def from_dict(cls, values: Mapping[str, Any]) -> AgentSettings:
         return cls(
             tts_voice=str(values.get("tts_voice") or "en-US-AriaNeural")[:128],
             default_region=str(values.get("default_region") or "")[:128],
             default_resource_group=str(values.get("default_resource_group") or "")[:256],
             system_prompt=str(values.get("system_prompt") or "")[:8_000],
-            disabled_tools=frozenset(
-                str(name) for name in (values.get("disabled_tools") or [])
-            ),
+            disabled_tools=frozenset(str(name) for name in (values.get("disabled_tools") or [])),
         )
 
 
@@ -81,7 +80,7 @@ class ApprovalManager:
         summary: str,
     ) -> PendingApproval:
         self._principal.require("azure.mutate")
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         fingerprint = self.fingerprint(tool_name, arguments)
         with self._lock:
             self._pending = {
@@ -105,10 +104,12 @@ class ApprovalManager:
             self._pending[item.id] = item
             return item
 
-    def decide(self, approval_id: UUID, approve: bool) -> tuple[PendingApproval, ApprovalGrant | None]:
+    def decide(
+        self, approval_id: UUID, approve: bool
+    ) -> tuple[PendingApproval, ApprovalGrant | None]:
         with self._lock:
             item = self._pending.pop(approval_id, None)
-        if not item or item.expires_at <= datetime.now(timezone.utc):
+        if not item or item.expires_at <= datetime.now(UTC):
             raise ValueError("approval is missing or expired")
         if not approve:
             return item, None
@@ -122,10 +123,16 @@ class ApprovalManager:
         )
 
     def latest(self) -> PendingApproval | None:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         with self._lock:
             live = [item for item in self._pending.values() if item.expires_at > now]
         return max(live, key=lambda item: item.expires_at) if live else None
+
+    def clear(self) -> list[PendingApproval]:
+        with self._lock:
+            items = list(self._pending.values())
+            self._pending.clear()
+        return items
 
 
 @dataclass(slots=True)

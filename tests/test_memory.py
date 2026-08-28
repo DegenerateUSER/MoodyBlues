@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -59,7 +59,7 @@ async def test_recent_history_queries_newest_then_returns_chronological():
         tenant_id=uuid4(),
         role="viewer",
         auth_session_id="test",
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
     )
     database = Database(rows)
     messages = await SupabaseMemory(database, principal).get_recent_conversations(3)

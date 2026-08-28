@@ -1,6 +1,6 @@
 import asyncio
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -10,6 +10,7 @@ from starlette.websockets import WebSocketDisconnect
 import backend.main as main
 from backend.auth import Principal, TokenClaims
 from backend.config import settings
+from backend.runtime import get_runtime
 
 
 class FakeAuthenticator:
@@ -26,11 +27,13 @@ class FakeDatabase:
 
     def __init__(self, principal):
         self.principal = principal
+        self.resolutions = 0
 
     async def ping(self):
         return True
 
     async def resolve_principal(self, _claims, _tenant_id):
+        self.resolutions += 1
         return self.principal
 
     async def get_settings(self, _tenant_id):
@@ -75,11 +78,10 @@ class SlowAgent:
         self.cancelled = False
 
     async def ainvoke(self, *_args, **_kwargs):
-        try:
-            await asyncio.sleep(10)
-        except asyncio.CancelledError:
-            self.cancelled = True
-            raise
+        runtime = get_runtime()
+        await asyncio.to_thread(runtime.cancellation.wait)
+        self.cancelled = True
+        raise asyncio.CancelledError
 
 
 def test_websocket_requires_authentication():
@@ -95,7 +97,7 @@ def test_websocket_requires_authentication():
 
 def test_interrupt_cancels_active_agent(monkeypatch):
     user_id, tenant_id = uuid4(), uuid4()
-    expires = datetime.now(timezone.utc) + timedelta(minutes=5)
+    expires = datetime.now(UTC) + timedelta(minutes=5)
     principal = Principal(
         user_id=user_id,
         tenant_id=tenant_id,
@@ -124,7 +126,18 @@ def test_interrupt_cancels_active_agent(monkeypatch):
             assert websocket.receive_json()["status"] == "processing"
             websocket.send_json({"type": "interrupt"})
             messages = [websocket.receive_json(), websocket.receive_json()]
+            resolutions = services.database.resolutions
+            websocket.send_json(
+                {
+                    "type": "approval_decision",
+                    "id": str(uuid4()),
+                    "approve": True,
+                }
+            )
+            invalid_approval = websocket.receive_json()
 
     assert slow_agent.cancelled
     assert {message["type"] for message in messages} == {"audio_cancel", "status"}
     assert not any(message.get("type") == "response" for message in messages)
+    assert invalid_approval["status"] == "expired"
+    assert services.database.resolutions == resolutions

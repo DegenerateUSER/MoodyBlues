@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 from uuid import UUID
 
@@ -34,12 +34,27 @@ class Database:
         self.client: Client | None = None
         self.available = False
         self._workers = asyncio.Semaphore(16)
+        self._background: set[asyncio.Task] = set()
 
     async def run(self, operation: Callable[[], T]) -> T:
         if not self.client:
             raise RuntimeError("database unavailable")
-        async with self._workers:
-            return await asyncio.to_thread(operation)
+
+        async def worker() -> T:
+            async with self._workers:
+                return await asyncio.to_thread(operation)
+
+        task = asyncio.create_task(worker())
+        self._background.add(task)
+
+        def completed(done: asyncio.Task) -> None:
+            self._background.discard(done)
+            if done.cancelled():
+                return
+            done.exception()
+
+        task.add_done_callback(completed)
+        return await asyncio.shield(task)
 
     async def connect(self) -> None:
         if not self._config.SUPABASE_URL or not self._config.SUPABASE_SERVICE_ROLE_KEY:
@@ -51,9 +66,7 @@ class Database:
             self._config.SUPABASE_SERVICE_ROLE_KEY,
         )
         self.client = client
-        await asyncio.to_thread(
-            lambda: client.table("tenants").select("id").limit(1).execute()
-        )
+        await asyncio.to_thread(lambda: client.table("tenants").select("id").limit(1).execute())
         self.available = True
 
     async def ping(self) -> bool:
@@ -77,9 +90,7 @@ class Database:
         def query():
             return (
                 self.client.table("tenant_memberships")
-                .select(
-                    "role,status,tenants!inner(azure_subscription_id,allowed_resource_groups)"
-                )
+                .select("role,status,tenants!inner(azure_subscription_id,allowed_resource_groups)")
                 .eq("tenant_id", str(tenant_id))
                 .eq("user_id", str(claims.user_id))
                 .eq("status", "active")
@@ -101,11 +112,7 @@ class Database:
             role=row["role"],
             auth_session_id=claims.auth_session_id,
             expires_at=claims.expires_at,
-            azure_subscription_id=(
-                tenant.get("azure_subscription_id")
-                or self._config.AZURE_SUBSCRIPTION_ID
-                or None
-            ),
+            azure_subscription_id=tenant.get("azure_subscription_id") or None,
             allowed_resource_groups=groups,
         )
 
@@ -133,7 +140,7 @@ class Database:
     async def update_settings(self, tenant_id: UUID, values: dict[str, Any]) -> None:
         if not values or not self.client:
             return
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(UTC).isoformat()
         rows = [
             {
                 "tenant_id": str(tenant_id),
@@ -144,39 +151,28 @@ class Database:
             for key, value in values.items()
         ]
         await self.run(
-            lambda: self.client.table("agent_settings")
-            .upsert(rows, on_conflict="tenant_id,key")
-            .execute()
+            lambda: (
+                self.client.table("agent_settings")
+                .upsert(rows, on_conflict="tenant_id,key")
+                .execute()
+            )
         )
 
     async def get_tenant(self, tenant_id: UUID) -> dict[str, Any]:
         if not self.client:
             raise RuntimeError("database unavailable")
         result = await self.run(
-            lambda: self.client.table("tenants")
-            .select("id,name,azure_subscription_id,allowed_resource_groups")
-            .eq("id", str(tenant_id))
-            .limit(1)
-            .execute()
+            lambda: (
+                self.client.table("tenants")
+                .select("id,name,azure_subscription_id,allowed_resource_groups")
+                .eq("id", str(tenant_id))
+                .limit(1)
+                .execute()
+            )
         )
         if not result.data:
             raise LookupError("tenant not found")
         return result.data[0]
-
-    async def update_tenant(
-        self,
-        tenant_id: UUID,
-        values: dict[str, Any],
-    ) -> dict[str, Any]:
-        if not self.client:
-            raise RuntimeError("database unavailable")
-        await self.run(
-            lambda: self.client.table("tenants")
-            .update(values)
-            .eq("id", str(tenant_id))
-            .execute()
-        )
-        return await self.get_tenant(tenant_id)
 
     async def log_activity(
         self,
@@ -205,3 +201,50 @@ class Database:
             await self.run(lambda: self.client.table("activity_log").insert(row).execute())
         except Exception:
             logger.exception("activity_log_write_failed")
+
+    async def create_azure_operation(
+        self,
+        principal: Principal,
+        *,
+        operation_id: UUID,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> None:
+        if not self.client:
+            raise RuntimeError("database unavailable")
+        row = {
+            "id": str(operation_id),
+            "tenant_id": str(principal.tenant_id),
+            "user_id": str(principal.user_id),
+            "tool_name": tool_name,
+            "arguments": arguments,
+            "status": "submitted",
+        }
+        await self.run(lambda: self.client.table("azure_operations").insert(row).execute())
+
+    async def complete_azure_operation(
+        self,
+        principal: Principal,
+        operation_id: UUID,
+        *,
+        operation_status: str,
+        result: str,
+    ) -> None:
+        if not self.client:
+            raise RuntimeError("database unavailable")
+        await self.run(
+            lambda: (
+                self.client.table("azure_operations")
+                .update(
+                    {
+                        "status": operation_status,
+                        "result": result[:32_000],
+                        "completed_at": datetime.now(UTC).isoformat(),
+                    }
+                )
+                .eq("tenant_id", str(principal.tenant_id))
+                .eq("user_id", str(principal.user_id))
+                .eq("id", str(operation_id))
+                .execute()
+            )
+        )

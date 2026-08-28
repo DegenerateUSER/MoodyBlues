@@ -81,6 +81,24 @@ CREATE INDEX IF NOT EXISTS activity_log_user_recent_idx
 CREATE INDEX IF NOT EXISTS activity_log_content_fts_idx
   ON public.activity_log USING gin (to_tsvector('english', content));
 
+CREATE TABLE IF NOT EXISTS public.azure_operations (
+  id UUID PRIMARY KEY,
+  tenant_id UUID NOT NULL,
+  user_id UUID NOT NULL,
+  tool_name TEXT NOT NULL,
+  arguments JSONB NOT NULL,
+  status TEXT NOT NULL CHECK (
+    status IN ('submitted', 'accepted', 'completed', 'failed', 'cancelled', 'unknown')
+  ),
+  result TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  completed_at TIMESTAMPTZ,
+  FOREIGN KEY (tenant_id, user_id)
+    REFERENCES public.tenant_memberships(tenant_id, user_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS azure_operations_tenant_recent_idx
+  ON public.azure_operations (tenant_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS public.knowledge_documents (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE,
@@ -166,12 +184,49 @@ BEGIN
   RETURN NEW;
 END
 $$;
-REVOKE ALL ON FUNCTION public.bootstrap_new_user() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.bootstrap_new_user() FROM PUBLIC, anon, authenticated;
 
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 CREATE TRIGGER on_auth_user_created
   AFTER INSERT ON auth.users
   FOR EACH ROW EXECUTE FUNCTION public.bootstrap_new_user();
+
+CREATE OR REPLACE FUNCTION public.reserve_knowledge_document(
+  document_id UUID,
+  document_tenant_id UUID,
+  document_filename TEXT,
+  document_file_type TEXT,
+  document_chunk_count INTEGER,
+  maximum_documents INTEGER
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtextextended(document_tenant_id::TEXT, 0));
+  IF (
+    SELECT count(*) FROM public.knowledge_documents
+    WHERE tenant_id = document_tenant_id
+  ) >= maximum_documents THEN
+    RETURN FALSE;
+  END IF;
+  INSERT INTO public.knowledge_documents (
+    id, tenant_id, filename, file_type, chunk_count, status
+  ) VALUES (
+    document_id, document_tenant_id, document_filename,
+    document_file_type, document_chunk_count, 'indexing'
+  );
+  RETURN TRUE;
+END
+$$;
+REVOKE ALL ON FUNCTION public.reserve_knowledge_document(
+  UUID, UUID, TEXT, TEXT, INTEGER, INTEGER
+) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.reserve_knowledge_document(
+  UUID, UUID, TEXT, TEXT, INTEGER, INTEGER
+) TO service_role;
 
 CREATE OR REPLACE FUNCTION public.match_knowledge(
   query_embedding extensions.vector(384),
@@ -190,6 +245,8 @@ LANGUAGE sql
 STABLE
 SECURITY INVOKER
 SET search_path = ''
+SET hnsw.iterative_scan = 'strict_order'
+SET hnsw.max_scan_tuples = '20000'
 AS $$
   SELECT
     chunks.document_id,
@@ -208,10 +265,52 @@ AS $$
 $$;
 REVOKE ALL ON FUNCTION public.match_knowledge(
   extensions.vector, UUID, INTEGER, REAL
-) FROM PUBLIC;
+) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.match_knowledge(
   extensions.vector, UUID, INTEGER, REAL
-) TO authenticated, service_role;
+) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.list_activity_turns(
+  target_tenant_id UUID,
+  requesting_user_id UUID,
+  include_all_users BOOLEAN,
+  search_query TEXT,
+  page_offset INTEGER,
+  page_count INTEGER
+)
+RETURNS TABLE (turn_id UUID, occurred_at TIMESTAMPTZ, total_count BIGINT)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+  WITH matching_turns AS (
+    SELECT log.turn_id, max(log.created_at) AS occurred_at
+    FROM public.activity_log AS log
+    WHERE log.tenant_id = target_tenant_id
+      AND (include_all_users OR log.user_id = requesting_user_id)
+      AND (
+        search_query IS NULL
+        OR to_tsvector('english', log.content)
+           @@ websearch_to_tsquery('english', search_query)
+      )
+    GROUP BY log.turn_id
+  )
+  SELECT
+    matching_turns.turn_id,
+    matching_turns.occurred_at,
+    count(*) OVER () AS total_count
+  FROM matching_turns
+  ORDER BY matching_turns.occurred_at DESC
+  OFFSET GREATEST(page_offset, 0)
+  LIMIT LEAST(GREATEST(page_count, 1), 200)
+$$;
+REVOKE ALL ON FUNCTION public.list_activity_turns(
+  UUID, UUID, BOOLEAN, TEXT, INTEGER, INTEGER
+) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.list_activity_turns(
+  UUID, UUID, BOOLEAN, TEXT, INTEGER, INTEGER
+) TO service_role;
 
 ALTER TABLE public.tenants ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tenant_memberships ENABLE ROW LEVEL SECURITY;
@@ -220,6 +319,7 @@ ALTER TABLE public.conversations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_preferences ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.agent_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.activity_log ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.azure_operations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.knowledge_documents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.knowledge_chunks ENABLE ROW LEVEL SECURITY;
 
@@ -234,37 +334,39 @@ DROP POLICY IF EXISTS profile_read ON public.profiles;
 CREATE POLICY profile_read ON public.profiles FOR SELECT
   USING (id = (SELECT auth.uid()));
 DROP POLICY IF EXISTS conversation_own ON public.conversations;
-CREATE POLICY conversation_own ON public.conversations FOR ALL
-  USING (user_id = (SELECT auth.uid()) AND (SELECT private.is_member(tenant_id)))
-  WITH CHECK (user_id = (SELECT auth.uid()) AND (SELECT private.is_member(tenant_id)));
+CREATE POLICY conversation_own ON public.conversations FOR SELECT
+  USING (user_id = (SELECT auth.uid()) AND (SELECT private.is_member(tenant_id)));
 DROP POLICY IF EXISTS preference_own ON public.user_preferences;
-CREATE POLICY preference_own ON public.user_preferences FOR ALL
-  USING (user_id = (SELECT auth.uid()) AND (SELECT private.is_member(tenant_id)))
-  WITH CHECK (user_id = (SELECT auth.uid()) AND (SELECT private.is_member(tenant_id)));
+CREATE POLICY preference_own ON public.user_preferences FOR SELECT
+  USING (user_id = (SELECT auth.uid()) AND (SELECT private.is_member(tenant_id)));
 DROP POLICY IF EXISTS settings_read ON public.agent_settings;
 CREATE POLICY settings_read ON public.agent_settings FOR SELECT
   USING ((SELECT private.is_member(tenant_id)));
 DROP POLICY IF EXISTS settings_admin ON public.agent_settings;
-CREATE POLICY settings_admin ON public.agent_settings FOR ALL
-  USING ((SELECT private.has_tenant_role(tenant_id, ARRAY['admin', 'owner'])))
-  WITH CHECK ((SELECT private.has_tenant_role(tenant_id, ARRAY['admin', 'owner'])));
 DROP POLICY IF EXISTS activity_read ON public.activity_log;
 CREATE POLICY activity_read ON public.activity_log FOR SELECT
-  USING (user_id = (SELECT auth.uid()) OR
+  USING ((user_id = (SELECT auth.uid()) AND (SELECT private.is_member(tenant_id))) OR
+    (SELECT private.has_tenant_role(tenant_id, ARRAY['admin', 'owner'])));
+DROP POLICY IF EXISTS azure_operation_read ON public.azure_operations;
+CREATE POLICY azure_operation_read ON public.azure_operations FOR SELECT
+  USING ((user_id = (SELECT auth.uid()) AND (SELECT private.is_member(tenant_id))) OR
     (SELECT private.has_tenant_role(tenant_id, ARRAY['admin', 'owner'])));
 DROP POLICY IF EXISTS knowledge_document_read ON public.knowledge_documents;
 CREATE POLICY knowledge_document_read ON public.knowledge_documents FOR SELECT
   USING ((SELECT private.is_member(tenant_id)));
 DROP POLICY IF EXISTS knowledge_document_write ON public.knowledge_documents;
-CREATE POLICY knowledge_document_write ON public.knowledge_documents FOR ALL
-  USING ((SELECT private.has_tenant_role(tenant_id, ARRAY['operator', 'admin', 'owner'])))
-  WITH CHECK ((SELECT private.has_tenant_role(tenant_id, ARRAY['operator', 'admin', 'owner'])));
 DROP POLICY IF EXISTS knowledge_chunk_read ON public.knowledge_chunks;
 CREATE POLICY knowledge_chunk_read ON public.knowledge_chunks FOR SELECT
   USING ((SELECT private.is_member(tenant_id)));
 DROP POLICY IF EXISTS knowledge_chunk_write ON public.knowledge_chunks;
-CREATE POLICY knowledge_chunk_write ON public.knowledge_chunks FOR ALL
-  USING ((SELECT private.has_tenant_role(tenant_id, ARRAY['operator', 'admin', 'owner'])))
-  WITH CHECK ((SELECT private.has_tenant_role(tenant_id, ARRAY['operator', 'admin', 'owner'])));
+
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+  REVOKE ALL ON TABLES FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+  REVOKE ALL ON SEQUENCES FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+  REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC, anon, authenticated;
 
 COMMIT;

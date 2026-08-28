@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import logging
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 
 from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
@@ -16,6 +17,8 @@ from backend.tools.azure_common import (
     validate_resource_group,
     validate_vm_name,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=32)
@@ -35,7 +38,7 @@ def get_vm_cpu_usage(resource_group: str, vm_name: str) -> str:
             f"/subscriptions/{subscription_id}/resourceGroups/{resource_group}"
             f"/providers/Microsoft.Compute/virtualMachines/{vm_name}"
         )
-        end_time = datetime.now(timezone.utc)
+        end_time = datetime.now(UTC)
         start_time = end_time - timedelta(hours=1)
         metrics = _monitor_client(subscription_id).metrics.list(
             resource_uri=resource_uri,
@@ -65,13 +68,15 @@ def get_vm_cpu_usage(resource_group: str, vm_name: str) -> str:
             "Time | CPU %",
             "-----|------",
             *[
-                f"{point['time']} | {point['cpu']:5.1f}% "
-                f"{'█' * min(int(point['cpu'] / 5), 20)}"
+                f"{point['time']} | {point['cpu']:5.1f}% {'█' * min(int(point['cpu'] / 5), 20)}"
                 for point in points
             ],
         ]
         return "\n".join(lines)
     except ResourceNotFoundError:
         return f"VM '{vm_name}' not found in resource group '{resource_group}'."
-    except (HttpResponseError, ValueError, PermissionError) as exc:
+    except HttpResponseError as exc:
+        logger.warning("azure_monitor_failed status=%s", exc.status_code)
+        return "Unable to get CPU metrics because Azure rejected the request."
+    except (ValueError, PermissionError) as exc:
         return f"Unable to get CPU metrics: {exc}"

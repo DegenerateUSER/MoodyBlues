@@ -49,6 +49,7 @@ and uses MediaSource for incremental MP3 playback with a whole-file fallback.
 - `tenant_memberships` is the authorization source of truth.
 - `conversations` stores completed user/assistant turns.
 - `activity_log` stores tenant/user/connection/turn-correlated audit events.
+- `azure_operations` durably records submitted and completed/unknown mutation outcomes.
 - `agent_settings` is tenant-scoped and snapshotted at turn start.
 - `knowledge_documents` and `knowledge_chunks` use pgvector and mandatory tenant filters.
 - Redis contains only disposable distributed rate-limit state.

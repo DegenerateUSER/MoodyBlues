@@ -6,6 +6,7 @@ It outputs MP3 audio that can be played directly in the browser.
 """
 
 import io
+
 import edge_tts
 
 from backend.config import settings

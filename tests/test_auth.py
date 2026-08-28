@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -30,7 +30,7 @@ def authenticator(public_key) -> JWTAuthenticator:
 @pytest.mark.asyncio
 async def test_oidc_verification_checks_issuer_audience_and_subject():
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     user_id = uuid4()
     token = jwt.encode(
         {
@@ -52,7 +52,7 @@ async def test_oidc_verification_checks_issuer_audience_and_subject():
 @pytest.mark.asyncio
 async def test_oidc_rejects_wrong_audience():
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     token = jwt.encode(
         {
             "sub": str(uuid4()),

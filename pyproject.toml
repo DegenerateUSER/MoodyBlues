@@ -33,7 +33,8 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-  "httpx>=0.28.1",
+  "fakeredis[lua]>=2.37.1",
+  "httpx2>=2.12.0",
   "pip-audit>=2.10.0",
   "pytest>=9.0.2",
   "pytest-asyncio>=1.3.0",
@@ -48,6 +49,7 @@ package = false
 [tool.pytest.ini_options]
 addopts = "-q --strict-markers"
 testpaths = ["tests"]
+pythonpath = ["."]
 asyncio_mode = "auto"
 markers = ["live: requires configured external services"]
 
@@ -61,6 +63,7 @@ ignore = ["S101"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S"]
+"backend/main.py" = ["B008"]
 
 [tool.coverage.run]
 branch = true
@@ -69,3 +72,4 @@ source = ["backend"]
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
+fail_under = 50

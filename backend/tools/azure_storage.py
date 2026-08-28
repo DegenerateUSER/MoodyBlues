@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from functools import lru_cache
 from itertools import islice
@@ -21,6 +22,7 @@ from backend.tools.azure_common import (
 )
 
 _CONTAINER_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$")
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=32)
@@ -35,13 +37,22 @@ def _container_name(value: str) -> str:
     return value
 
 
+def _scoped_accounts(runtime, client):
+    groups = runtime.principal.allowed_resource_groups
+    if "*" in groups:
+        yield from client.storage_accounts.list(**request_options())
+        return
+    for group in sorted(groups):
+        yield from client.storage_accounts.list_by_resource_group(group, **request_options())
+
+
 def _resolve_account(account_name: str) -> tuple[str, str]:
     """Resolve a user-supplied account name through ARM, never URL interpolation."""
 
     runtime, subscription_id = azure_runtime()
     account_name = validate_storage_account(account_name)
     client = _management_client(subscription_id)
-    for account in client.storage_accounts.list(**request_options()):
+    for account in _scoped_accounts(runtime, client):
         if account.name != account_name:
             continue
         resource_group = resource_group_from_id(account.id)
@@ -61,13 +72,7 @@ def list_storage_accounts() -> str:
 
     try:
         runtime, subscription_id = azure_runtime()
-        accounts = [
-            account
-            for account in _management_client(subscription_id).storage_accounts.list(
-                **request_options()
-            )
-            if runtime.principal.allows_resource_group(resource_group_from_id(account.id))
-        ]
+        accounts = list(_scoped_accounts(runtime, _management_client(subscription_id)))
         if not accounts:
             return "No storage accounts found in this tenant's Azure scope."
         rows = [
@@ -77,7 +82,10 @@ def list_storage_accounts() -> str:
             for account in accounts
         ]
         return f"Found {len(accounts)} storage account(s):\n" + "\n".join(rows)
-    except (HttpResponseError, ValueError, PermissionError) as exc:
+    except HttpResponseError as exc:
+        logger.warning("azure_storage_accounts_failed status=%s", exc.status_code)
+        return "Unable to list storage accounts because Azure rejected the request."
+    except (ValueError, PermissionError) as exc:
         return f"Unable to list storage accounts: {exc}"
 
 
@@ -104,7 +112,10 @@ def list_containers(account_name: str) -> str:
         return f"Found {len(containers)} container(s){suffix}:\n" + "\n".join(rows)
     except ResourceNotFoundError:
         return f"Storage account '{account_name}' not found in this tenant's scope."
-    except (HttpResponseError, ValueError, PermissionError) as exc:
+    except HttpResponseError as exc:
+        logger.warning("azure_containers_failed status=%s", exc.status_code)
+        return "Unable to list containers because Azure rejected the request."
+    except (ValueError, PermissionError) as exc:
         return f"Unable to list containers: {exc}"
 
 
@@ -116,9 +127,9 @@ def list_blobs(account_name: str, container_name: str) -> str:
         account_name = validate_storage_account(account_name)
         container_name = _container_name(container_name)
         endpoint, _ = _resolve_account(account_name)
-        container = BlobServiceClient(
-            endpoint, credential=credential()
-        ).get_container_client(container_name)
+        container = BlobServiceClient(endpoint, credential=credential()).get_container_client(
+            container_name
+        )
         blobs = list(islice(container.list_blobs(**request_options()), 51))
         if not blobs:
             return f"No blobs found in container '{container_name}'."
@@ -127,11 +138,13 @@ def list_blobs(account_name: str, container_name: str) -> str:
         shown_size = sum(blob.size or 0 for blob in blobs)
         rows = [f"• {blob.name} ({(blob.size or 0) / 1024:.1f} KB)" for blob in blobs]
         suffix = "first 50" if truncated else f"{len(blobs)}"
-        return (
-            f"Showing {suffix} blob(s) ({shown_size / 1024 / 1024:.2f} MB shown):\n"
-            + "\n".join(rows)
+        return f"Showing {suffix} blob(s) ({shown_size / 1024 / 1024:.2f} MB shown):\n" + "\n".join(
+            rows
         )
     except ResourceNotFoundError:
         return f"Storage account or container '{container_name}' was not found."
-    except (HttpResponseError, ValueError, PermissionError) as exc:
+    except HttpResponseError as exc:
+        logger.warning("azure_blobs_failed status=%s", exc.status_code)
+        return "Unable to list blobs because Azure rejected the request."
+    except (ValueError, PermissionError) as exc:
         return f"Unable to list blobs: {exc}"

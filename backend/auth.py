@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
 import jwt
 from fastapi import HTTPException, WebSocket, status
 from jwt import PyJWKClient
-from jwt.exceptions import InvalidTokenError
+from jwt.exceptions import (
+    InvalidTokenError,
+    PyJWKClientConnectionError,
+    PyJWKClientError,
+)
 
 from backend.config import Settings
-
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "viewer": frozenset(
@@ -114,7 +117,7 @@ class JWTAuthenticator:
             options={"require": ["exp", "iat", "sub"]},
         )
         user_id = UUID(payload["sub"])
-        expires_at = datetime.fromtimestamp(payload["exp"], tz=timezone.utc)
+        expires_at = datetime.fromtimestamp(payload["exp"], tz=UTC)
         session_id = str(payload.get("session_id") or payload.get("sid") or payload["sub"])
         return TokenClaims(user_id, session_id, expires_at, token)
 
@@ -123,7 +126,12 @@ class JWTAuthenticator:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid bearer token")
         try:
             return await asyncio.to_thread(self._verify_sync, token)
-        except (InvalidTokenError, ValueError, TypeError):
+        except PyJWKClientConnectionError:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Identity provider temporarily unavailable",
+            ) from None
+        except (InvalidTokenError, PyJWKClientError, ValueError, TypeError):
             raise HTTPException(
                 status.HTTP_401_UNAUTHORIZED,
                 "Invalid or expired bearer token",
@@ -156,8 +164,7 @@ def websocket_bearer(websocket: WebSocket) -> tuple[str, str]:
         return bearer_from_authorization(authorization), "bearer"
 
     protocols = [
-        item.strip()
-        for item in websocket.headers.get("sec-websocket-protocol", "").split(",")
+        item.strip() for item in websocket.headers.get("sec-websocket-protocol", "").split(",")
     ]
     if len(protocols) != 2 or protocols[0].casefold() != "bearer" or not protocols[1]:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "WebSocket authentication required")

@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -56,7 +56,7 @@ async def test_membership_resolution_requires_user_and_tenant_filters():
     claims = TokenClaims(
         user_id,
         "session",
-        datetime.now(timezone.utc) + timedelta(minutes=5),
+        datetime.now(UTC) + timedelta(minutes=5),
         "token",
     )
     principal = await database.resolve_principal(claims, tenant_id)
