@@ -1,0 +1,17 @@
+.git
+.github
+.cursor
+.env
+**/.env
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.ruff_cache
+.venv
+venv
+frontend/node_modules
+frontend/dist
+node_modules
+tests
+*.md
+!README.md
