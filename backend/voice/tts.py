@@ -60,7 +60,7 @@ async def list_voices(language: str = "en") -> list[dict]:
         language: Language code prefix to filter by (e.g., "en", "es").
 
     Returns:
-        List of dicts with ShortName, Gender, Locale for each voice.
+        List of dictionaries with name, gender, and locale.
     """
     all_voices = await edge_tts.list_voices()
     filtered = [
@@ -72,4 +72,4 @@ async def list_voices(language: str = "en") -> list[dict]:
         for v in all_voices
         if v["Locale"].startswith(language)
     ]
-    return filtered
+    return sorted(filtered, key=lambda voice: (voice["locale"], voice["name"]))

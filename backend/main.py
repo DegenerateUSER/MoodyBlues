@@ -1,637 +1,1186 @@
-"""
-MoodyBlues — FastAPI application entry point.
+"""Production FastAPI application for MoodyBlues."""
 
-Endpoints:
-  GET  /                          → Serve the browser UI
-  GET  /api/health                → Health check
-  GET  /api/voices                → List available TTS voices
-  GET  /api/tools                 → List available agent tools
-  GET  /api/knowledge             → List indexed documents
-  POST /api/knowledge/upload      → Upload a document to the knowledge base
-  DELETE /api/knowledge/{doc_id}  → Delete a document from the knowledge base
-  GET  /api/settings              → Read agent settings
-  PUT  /api/settings              → Update agent settings
-  GET  /api/conversations         → Paginated activity log with search
-  WS   /ws                        → Voice/text conversation WebSocket
-"""
+from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import struct
 import math
-import uuid
-import tempfile
 import os
+import struct
+import tempfile
+import time
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Any
+from uuid import UUID, uuid4
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Query
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
-from langchain_core.messages import HumanMessage
-from supabase import create_client
+from langchain_core.messages import AIMessage, HumanMessage
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from backend.config import settings
-from backend.agent.graph import agent, ALL_TOOLS, set_session_context
-from backend.agent.prompts import SYSTEM_PROMPT, SESSION_CONTEXT_TEMPLATE
-from backend.voice.stt import transcribe_audio
-from backend.voice.tts import synthesize_speech, list_voices
+from backend.agent.graph import ALL_TOOLS, TOOL_PERMISSIONS, agent
+from backend.auth import (
+    JWTAuthenticator,
+    Principal,
+    TokenClaims,
+    bearer_from_authorization,
+    websocket_bearer,
+)
+from backend.config import Settings, settings
+from backend.db import Database
 from backend.memory.supabase import SupabaseMemory
-from backend.rag.knowledge import get_knowledge_base, SUPPORTED_EXTENSIONS
-from backend.tools.memory_rag import set_active_memory
+from backend.observability import configure_logging, instrument_app
+from backend.rag.knowledge import KnowledgeBase, SUPPORTED_EXTENSIONS
+from backend.rate_limit import RateLimitExceeded, RateLimiter
+from backend.runtime import (
+    AgentRuntime,
+    AgentSettings,
+    ApprovalManager,
+    PendingApproval,
+    runtime_scope,
+)
+from backend.tools.azure_vm import execute_approved_vm_action
+from backend.tools.azure_common import validate_resource_group_name
+from backend.voice.stt import transcribe_audio
+from backend.voice.tts import list_voices, stream_speech
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("moodyblues")
+bearer_scheme = HTTPBearer(auto_error=False)
 
-app = FastAPI(title="MoodyBlues", version="0.2.0")
 
-# Serve static files (JS, CSS, etc.)
-app.mount("/static", StaticFiles(directory="static"), name="static")
+@dataclass(slots=True)
+class Services:
+    config: Settings
+    database: Database = field(init=False)
+    limiter: RateLimiter = field(init=False)
+    knowledge: KnowledgeBase = field(init=False)
+    authenticator: JWTAuthenticator | None = None
+    accepting: bool = False
+    sockets: set[WebSocket] = field(default_factory=set)
+    stt_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(8))
+    turn_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(16))
+    voice_cache: tuple[float, list[dict]] = field(default_factory=lambda: (0.0, []))
+    voice_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
-# Supabase client for settings / activity_log tables
-# Validate connection at startup
-_supabase = None
-_supabase_available = False
-
-try:
-    if not settings.SUPABASE_URL or not settings.SUPABASE_KEY:
-        logger.warning("Supabase credentials not configured - memory features disabled")
-    else:
-        _supabase = create_client(settings.SUPABASE_URL, settings.SUPABASE_KEY)
-        # Test connection
-        _supabase.table("users").select("id").limit(1).execute()
-        _supabase_available = True
-        logger.info("✓ Supabase connection established")
-except Exception as e:
-    logger.error(f"✗ Supabase connection failed: {e}")
-    logger.error("  → Memory and conversation history features will be disabled")
-    logger.error(f"  → Check SUPABASE_URL in .env: {settings.SUPABASE_URL[:40]}...")
-    _supabase = None
-    _supabase_available = False
+    def __post_init__(self):
+        self.database = Database(self.config)
+        self.limiter = RateLimiter(
+            self.config.REDIS_URL,
+            fail_closed=self.config.RATE_LIMIT_FAIL_CLOSED,
+        )
+        self.knowledge = KnowledgeBase(self.database, self.config)
 
 
 class SettingsPayload(BaseModel):
-    tts_voice: str = ""
-    default_region: str = ""
-    default_resource_group: str = ""
-    system_prompt: str = ""
-    enabled_tools: list[str] = []
+    model_config = ConfigDict(extra="forbid")
+
+    tts_voice: str | None = Field(None, max_length=128)
+    default_region: str | None = Field(None, max_length=128)
+    default_resource_group: str | None = Field(None, max_length=256)
+    system_prompt: str | None = Field(None, max_length=8_000)
+    disabled_tools: list[str] | None = Field(None, max_length=100)
+
+    @field_validator("disabled_tools")
+    @classmethod
+    def unique_tools(cls, value: list[str] | None):
+        return sorted(set(value)) if value is not None else value
 
 
-async def _log_activity(
-    session_id: str,
-    role: str,
-    content: str,
-    tool_name: str | None = None,
-    metadata: dict | None = None,
-) -> None:
-    """Insert a row into activity_log (fire-and-forget, errors logged)."""
-    if not _supabase_available or not _supabase:
-        return  # Silently skip if Supabase is not available
+class ApprovalDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
+    id: UUID
+    approve: bool
+
+
+class TenantPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(None, min_length=1, max_length=120)
+    azure_subscription_id: UUID | None = None
+    allowed_resource_groups: list[str] | None = Field(None, max_length=100)
+
+    @field_validator("allowed_resource_groups")
+    @classmethod
+    def valid_resource_groups(cls, groups: list[str] | None):
+        if groups is None:
+            return groups
+        normalized = []
+        for group in groups:
+            normalized.append("*" if group == "*" else validate_resource_group_name(group))
+        return sorted(set(normalized))
+
+
+def _services(request: Request) -> Services:
+    return request.app.state.services
+
+
+async def current_principal(
+    request: Request,
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(bearer_scheme)
+    ] = None,
+    x_tenant_id: Annotated[str | None, Header()] = None,
+) -> Principal:
+    services = _services(request)
+    database_ready = services.database.available or await services.database.ping()
+    if not services.authenticator or not database_ready:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Authentication unavailable")
+    authorization = (
+        f"{credentials.scheme} {credentials.credentials}" if credentials else None
+    )
+    claims = await services.authenticator.verify(bearer_from_authorization(authorization))
     try:
-        _supabase.table("activity_log").insert({
-            "session_id": session_id,
-            "role": role,
-            "content": content,
-            "tool_name": tool_name,
-            "metadata": metadata or {},
-        }).execute()
-    except Exception as e:
-        # Only log once per session to avoid spam
-        if not hasattr(_log_activity, '_error_logged'):
-            logger.warning(f"Activity logging disabled due to connection error: {e}")
-            _log_activity._error_logged = True
-
-
-# ──────────────────────────── REST Endpoints ────────────────────────────
-
-
-@app.get("/")
-async def index():
-    """Serve the main browser UI."""
-    return FileResponse("static/index.html")
-
-
-@app.get("/api/health")
-async def health():
-    """Health check endpoint."""
-    return {"status": "ok", "version": "0.2.0"}
-
-
-@app.get("/api/voices")
-async def get_voices():
-    """List available edge-tts voices."""
-    voices = await list_voices("en")
-    return {"voices": voices, "current": settings.TTS_VOICE}
-
-
-@app.get("/api/tools")
-async def get_tools():
-    """List available agent tools."""
-    tools_info = []
-    for tool in ALL_TOOLS:
-        tools_info.append({
-            "name": tool.name,
-            "description": tool.description,
-        })
-    return {"tools": tools_info}
-
-
-# ──────────────────────────── Knowledge Base Endpoints ────────────────────────────
-
-
-@app.get("/api/knowledge")
-async def list_knowledge():
-    """List all indexed documents in the knowledge base."""
-    kb = get_knowledge_base()
-    stats = kb.get_stats()
-    return stats
-
-
-@app.post("/api/knowledge/upload")
-async def upload_knowledge(file: UploadFile = File(...)):
-    """Upload a document to the knowledge base.
-
-    Supports PDF, TXT, and MD files.
-    """
-    filename = file.filename or "uploaded_file"
-    ext = Path(filename).suffix.lower()
-
-    if ext not in SUPPORTED_EXTENSIONS:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "error": f"Unsupported file type: {ext}. "
-                f"Supported: {', '.join(SUPPORTED_EXTENSIONS)}"
-            },
-        )
-
-    # Read file content
-    content = await file.read()
-    if not content:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "Uploaded file is empty"},
-        )
-
-    # Save to temp file for processing (PDF needs a file path)
-    tmp_dir = tempfile.mkdtemp()
-    tmp_path = os.path.join(tmp_dir, filename)
+        tenant_id = UUID(x_tenant_id) if x_tenant_id else claims.user_id
+    except ValueError:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid tenant identifier") from None
+    principal = await services.database.resolve_principal(claims, tenant_id)
+    if not principal:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Tenant membership required")
     try:
-        with open(tmp_path, "wb") as f:
-            f.write(content)
+        await services.limiter.consume(
+            "api",
+            f"{principal.tenant_id}:{principal.user_id}",
+            capacity=120,
+            period_seconds=60,
+        )
+    except RateLimitExceeded as exc:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Rate limit exceeded",
+            headers={"Retry-After": str(math.ceil(exc.retry_after))},
+        ) from None
+    except RuntimeError:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Rate-limit service unavailable",
+        ) from None
+    request.state.principal = principal
+    return principal
 
-        kb = get_knowledge_base()
-        # Run blocking ChromaDB operation in thread pool to avoid blocking event loop
-        loop = asyncio.get_event_loop()
-        doc_id = await loop.run_in_executor(
-            None,
-            partial(kb.upload_document, tmp_path, metadata={"uploaded_name": filename}),
+
+def permission(name: str):
+    async def dependency(
+        principal: Annotated[Principal, Depends(current_principal)],
+    ) -> Principal:
+        if not principal.can(name):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Insufficient permission")
+        return principal
+
+    return dependency
+
+
+def _trim_history(messages: list, config: Settings) -> list:
+    candidate = list(messages[-config.MAX_HISTORY_MESSAGES :])
+    while candidate and candidate[0].type not in {"human", "user"}:
+        candidate.pop(0)
+    while candidate and sum(len(str(message.content)) for message in candidate) > config.MAX_HISTORY_CHARS:
+        candidate.pop(0)
+        while candidate and candidate[0].type not in {"human", "user"}:
+            candidate.pop(0)
+    return candidate
+
+
+def _message_text(message) -> str:
+    return message.content if isinstance(message.content, str) else json.dumps(message.content)
+
+
+def _approval_event(item: PendingApproval) -> dict[str, Any]:
+    return {
+        "type": "approval_required",
+        "id": str(item.id),
+        "tool": item.tool_name,
+        "summary": item.summary,
+        "expires_at": item.expires_at.isoformat(),
+    }
+
+
+def create_app(config: Settings = settings, supplied_services: Services | None = None) -> FastAPI:
+    services = supplied_services or Services(config)
+    manage_services = supplied_services is None
+    configure_logging(config.LOG_LEVEL)
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        errors = config.validation_errors()
+        if errors and config.ENVIRONMENT == "production":
+            raise RuntimeError("Invalid production configuration: " + "; ".join(errors))
+        for error in errors:
+            logger.warning("configuration_warning: %s", error)
+        if manage_services:
+            try:
+                await services.database.connect()
+            except Exception:
+                logger.exception("database_startup_failed")
+            try:
+                await services.limiter.connect()
+            except Exception:
+                logger.exception("rate_limiter_startup_failed")
+            try:
+                services.authenticator = JWTAuthenticator(config)
+            except ValueError:
+                logger.warning("oidc_authentication_not_configured")
+        services.accepting = True
+        yield
+        services.accepting = False
+        sockets = list(services.sockets)
+        await asyncio.gather(
+            *(socket.close(code=1012, reason="service restart") for socket in sockets),
+            return_exceptions=True,
+        )
+        if manage_services:
+            await services.limiter.close()
+
+    app = FastAPI(
+        title="MoodyBlues",
+        version=config.APP_VERSION,
+        docs_url="/api/docs" if config.ENVIRONMENT != "production" else None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
+    app.state.services = services
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(config.ALLOWED_HOSTS))
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(config.ALLOWED_ORIGINS),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "DELETE"],
+        allow_headers=["Authorization", "Content-Type", "X-Tenant-ID", "X-Request-ID"],
+    )
+    instrument_app(app)
+
+    @app.middleware("http")
+    async def request_metadata(request: Request, call_next):
+        request_id = request.headers.get("x-request-id", "")
+        if len(request_id) > 128 or not request_id:
+            request_id = str(uuid4())
+        request.state.request_id = request_id
+        if request.url.path not in {"/livez", "/readyz", "/api/health"}:
+            identity = request.client.host if request.client else "unknown"
+            try:
+                await services.limiter.consume(
+                    "ip", identity, capacity=300, period_seconds=60
+                )
+            except RateLimitExceeded as exc:
+                return JSONResponse(
+                    status_code=429,
+                    content={"error": "rate_limited", "message": "Rate limit exceeded"},
+                    headers={"Retry-After": str(math.ceil(exc.retry_after))},
+                )
+            except RuntimeError:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "dependency_unavailable",
+                        "message": "Rate-limit service unavailable",
+                    },
+                )
+        if request.url.path == "/api/knowledge/upload":
+            try:
+                content_length = int(request.headers.get("content-length", "0"))
+            except ValueError:
+                content_length = 0
+            if content_length > config.MAX_UPLOAD_BYTES + 1024 * 1024:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "error": "upload_too_large",
+                        "message": "Upload exceeds the configured size limit",
+                    },
+                )
+        started = time.monotonic()
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "microphone=(self), camera=(), geolocation=()"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            f"connect-src 'self' {config.SUPABASE_URL}; "
+            "img-src 'self' data:; media-src 'self' blob:; "
+            "script-src 'self'; style-src 'self'; object-src 'none'; "
+            "base-uri 'self'; frame-ancestors 'none'"
+        )
+        if config.ENVIRONMENT == "production":
+            response.headers["Strict-Transport-Security"] = (
+                "max-age=31536000; includeSubDomains"
+            )
+        logger.info(
+            "request method=%s path=%s status=%s duration_ms=%d request_id=%s",
+            request.method,
+            request.url.path,
+            response.status_code,
+            (time.monotonic() - started) * 1000,
+            request_id,
+        )
+        return response
+
+    @app.exception_handler(RateLimitExceeded)
+    async def rate_limit_handler(_request: Request, exc: RateLimitExceeded):
+        return JSONResponse(
+            status_code=429,
+            content={"error": "rate_limited", "message": "Rate limit exceeded"},
+            headers={"Retry-After": str(math.ceil(exc.retry_after))},
         )
 
-        return {
-            "doc_id": doc_id,
-            "filename": filename,
-            "size_bytes": len(content),
-            "message": f"Document '{filename}' indexed successfully.",
-        }
-
-    except Exception as e:
-        logger.error(f"Upload failed: {e}")
+    @app.exception_handler(Exception)
+    async def unexpected_error(request: Request, _exc: Exception):
+        logger.exception(
+            "unhandled_request_error request_id=%s",
+            getattr(request.state, "request_id", "unknown"),
+        )
         return JSONResponse(
             status_code=500,
-            content={"error": str(e)},
+            content={"error": "internal_error", "message": "The request could not be completed"},
         )
-    finally:
-        # Clean up temp file
-        try:
-            os.remove(tmp_path)
-            os.rmdir(tmp_dir)
-        except OSError:
-            pass
 
+    @app.get("/livez", include_in_schema=False)
+    @app.get("/api/health")
+    async def live():
+        return {
+            "status": "ok",
+            "version": config.APP_VERSION,
+            "build": config.BUILD_SHA,
+        }
 
-@app.delete("/api/knowledge/{doc_id}")
-async def delete_knowledge(doc_id: str):
-    """Delete a document from the knowledge base."""
-    kb = get_knowledge_base()
-    deleted = kb.delete_document(doc_id)
-
-    if deleted:
-        return {"message": f"Document {doc_id} deleted."}
-    else:
+    @app.get("/readyz", include_in_schema=False)
+    async def ready():
+        database_ok = await services.database.ping()
+        ready_now = (
+            services.accepting
+            and database_ok
+            and services.authenticator is not None
+            and services.limiter.available
+        )
         return JSONResponse(
-            status_code=404,
-            content={"error": f"Document {doc_id} not found."},
+            status_code=200 if ready_now else 503,
+            content={"status": "ready" if ready_now else "not_ready"},
         )
 
+    @app.get("/api/session")
+    async def session(
+        principal: Annotated[Principal, Depends(current_principal)],
+    ):
+        return {
+            "user_id": str(principal.user_id),
+            "tenant_id": str(principal.tenant_id),
+            "role": principal.role,
+            "permissions": sorted(principal.permissions),
+        }
 
-# ──────────────────────────── Settings Endpoints ────────────────────────────
+    @app.get("/api/tenant")
+    async def tenant(
+        principal: Annotated[Principal, Depends(permission("settings.read"))],
+    ):
+        return await services.database.get_tenant(principal.tenant_id)
 
+    @app.put("/api/tenant")
+    async def update_tenant(
+        payload: TenantPayload,
+        principal: Annotated[Principal, Depends(permission("tenant.manage"))],
+    ):
+        values = payload.model_dump(exclude_unset=True)
+        if values.get("azure_subscription_id"):
+            values["azure_subscription_id"] = str(values["azure_subscription_id"])
+        return await services.database.update_tenant(principal.tenant_id, values)
 
-@app.get("/api/settings")
-async def get_settings_endpoint():
-    """Read all agent settings and return as a flat JSON object."""
-    if not _supabase_available or not _supabase:
-        return JSONResponse(
-            status_code=503,
-            content={"error": "Supabase connection unavailable - settings feature disabled"}
-        )
+    @app.get("/api/voices")
+    async def voices(
+        _principal: Annotated[Principal, Depends(permission("settings.read"))],
+    ):
+        async with services.voice_lock:
+            cached_at, cached = services.voice_cache
+            if not cached or time.monotonic() - cached_at > 3_600:
+                cached = await asyncio.wait_for(list_voices("en"), timeout=15)
+                services.voice_cache = (time.monotonic(), cached)
+        return {"voices": cached}
 
-    try:
-        result = _supabase.table("agent_settings").select("key, value").execute()
-        out: dict = {}
-        for row in result.data:
-            key = row["key"]
-            val = row["value"]
-            # enabled_tools is stored as JSON list string
-            if key == "enabled_tools":
-                try:
-                    out[key] = json.loads(val) if val else []
-                except json.JSONDecodeError:
-                    out[key] = []
-            else:
-                out[key] = val
-        return out
-    except Exception as e:
-        logger.error(f"Failed to read settings: {e}")
-        return JSONResponse(status_code=500, content={"error": str(e)})
-
-
-@app.put("/api/settings")
-async def update_settings_endpoint(payload: SettingsPayload):
-    """Upsert agent settings from the dashboard."""
-    if not _supabase_available or not _supabase:
-        return JSONResponse(
-            status_code=503,
-            content={"error": "Supabase connection unavailable - settings feature disabled"}
-        )
-
-    try:
-        items = payload.model_dump()
-        for key, value in items.items():
-            store_value = json.dumps(value) if key == "enabled_tools" else str(value)
-            _supabase.table("agent_settings").upsert(
+    @app.get("/api/tools")
+    async def tools(
+        principal: Annotated[Principal, Depends(permission("settings.read"))],
+    ):
+        tenant_settings = await services.database.get_settings(principal.tenant_id)
+        disabled = set(tenant_settings["disabled_tools"])
+        return {
+            "tools": [
                 {
-                    "key": key,
-                    "value": store_value,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                },
-                on_conflict="key",
-            ).execute()
-        return {"message": "Settings saved."}
-    except Exception as e:
-        logger.error(f"Failed to save settings: {e}")
-        return JSONResponse(status_code=500, content={"error": str(e)})
+                    "name": tool.name,
+                    "description": tool.description,
+                    "enabled": tool.name not in disabled,
+                }
+                for tool in ALL_TOOLS
+                if principal.can(TOOL_PERMISSIONS[tool.name])
+            ]
+        }
 
+    @app.get("/api/settings")
+    async def get_settings(
+        principal: Annotated[Principal, Depends(permission("settings.read"))],
+    ):
+        return await services.database.get_settings(principal.tenant_id)
 
-# ──────────────────────────── Conversation Logs Endpoints ────────────────────────────
+    @app.put("/api/settings")
+    async def update_settings(
+        payload: SettingsPayload,
+        principal: Annotated[Principal, Depends(permission("settings.write"))],
+    ):
+        values = payload.model_dump(exclude_unset=True, exclude_none=True)
+        unknown = set(values.get("disabled_tools", [])) - {tool.name for tool in ALL_TOOLS}
+        if unknown:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Unknown tool name")
+        await services.database.update_settings(principal.tenant_id, values)
+        return await services.database.get_settings(principal.tenant_id)
 
+    @app.get("/api/knowledge")
+    async def knowledge(
+        principal: Annotated[Principal, Depends(permission("knowledge.read"))],
+    ):
+        return await services.knowledge.get_stats(principal.tenant_id)
 
-@app.get("/api/conversations")
-async def list_conversations(
-    page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=200),
-    search: Optional[str] = Query(None),
-):
-    """Return paginated activity log entries with optional full-text search."""
-    if not _supabase_available or not _supabase:
-        return JSONResponse(
-            status_code=503,
-            content={"error": "Supabase connection unavailable - conversation logs feature disabled"}
+    @app.post("/api/knowledge/upload", status_code=201)
+    async def upload_knowledge(
+        principal: Annotated[Principal, Depends(permission("knowledge.write"))],
+        file: UploadFile = File(...),
+    ):
+        try:
+            await services.limiter.consume(
+                "upload",
+                f"{principal.tenant_id}:{principal.user_id}",
+                capacity=10,
+                period_seconds=3_600,
+            )
+        except RuntimeError:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Rate-limit service unavailable",
+            ) from None
+        display_name = Path((file.filename or "").replace("\\", "/")).name[:255]
+        extension = Path(display_name).suffix.lower()
+        if not display_name or extension not in SUPPORTED_EXTENSIONS:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unsupported file type")
+
+        path: Path | None = None
+        total = 0
+        first_bytes = b""
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=extension) as temporary:
+                path = Path(temporary.name)
+                while chunk := await file.read(64 * 1024):
+                    total += len(chunk)
+                    if total > config.MAX_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                            "Upload exceeds the configured size limit",
+                        )
+                    if not first_bytes:
+                        first_bytes = chunk[:8]
+                    temporary.write(chunk)
+            if total == 0:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, "Uploaded file is empty")
+            if extension == ".pdf" and not first_bytes.startswith(b"%PDF-"):
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid PDF signature")
+            async with asyncio.timeout(180):
+                document_id = await services.knowledge.upload_document(
+                    principal.tenant_id, path, display_name
+                )
+            return {
+                "doc_id": str(document_id),
+                "filename": display_name,
+                "size_bytes": total,
+            }
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        finally:
+            await file.close()
+            if path:
+                with suppress(OSError):
+                    os.unlink(path)
+
+    @app.delete("/api/knowledge/{document_id}")
+    async def delete_knowledge(
+        document_id: UUID,
+        principal: Annotated[Principal, Depends(permission("knowledge.write"))],
+    ):
+        deleted = await services.knowledge.delete_document(
+            principal.tenant_id, document_id
         )
+        if not deleted:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Document not found")
+        return {"message": "Document deleted"}
 
-    try:
+    @app.get("/api/conversations")
+    async def conversations(
+        principal: Annotated[Principal, Depends(current_principal)],
+        page: int = Query(1, ge=1),
+        page_size: int = Query(50, ge=1, le=200),
+        search: str | None = Query(None, max_length=200),
+    ):
+        if not (principal.can("logs.read.own") or principal.can("logs.read.all")):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Insufficient permission")
+        client = services.database.client
+        if not client:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Database unavailable")
         offset = (page - 1) * page_size
-        query = _supabase.table("activity_log").select("*", count="exact")
 
-        if search:
-            # Supabase full-text search via the GIN index
-            query = query.text_search("content", search, config="english")
+        def query_logs():
+            query = (
+                client.table("activity_log")
+                .select(
+                    "id,user_id,connection_id,turn_id,role,content,tool_name,"
+                    "metadata,created_at",
+                    count="exact",
+                )
+                .eq("tenant_id", str(principal.tenant_id))
+            )
+            if not principal.can("logs.read.all"):
+                query = query.eq("user_id", str(principal.user_id))
+            if search:
+                query = query.text_search("content", search, config="english")
+            return (
+                query.order("created_at", desc=True)
+                .range(offset, offset + page_size - 1)
+                .execute()
+            )
 
-        query = query.order("created_at", desc=True)
-        query = query.range(offset, offset + page_size - 1)
-
-        result = query.execute()
+        result = await services.database.run(query_logs)
         total = result.count or 0
-        has_more = (offset + page_size) < total
-
         return {
             "conversations": result.data,
-            "has_more": has_more,
+            "has_more": offset + page_size < total,
             "total": total,
             "page": page,
         }
-    except Exception as e:
-        logger.error(f"Failed to list conversations: {e}")
-        return JSONResponse(status_code=500, content={"error": str(e)})
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(websocket: WebSocket):
+        await _handle_websocket(websocket, services)
+
+    app.mount("/static", StaticFiles(directory=config.STATIC_DIR), name="static")
+    if config.FRONTEND_DIST_DIR.is_dir():
+        assets = config.FRONTEND_DIST_DIR / "assets"
+        if assets.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    async def spa(path: str):
+        if path.startswith(("api/", "ws", "static/")):
+            raise HTTPException(status.HTTP_404_NOT_FOUND)
+        index = config.FRONTEND_DIST_DIR / "index.html"
+        if index.is_file():
+            return FileResponse(index)
+        if not path:
+            return JSONResponse(
+                status_code=503,
+                content={"error": "frontend_unavailable", "message": "Frontend is not built"},
+            )
+        raise HTTPException(status.HTTP_404_NOT_FOUND)
+
+    return app
 
 
-# ──────────────────────────── WebSocket Endpoint ────────────────────────────
+async def _websocket_identity(
+    websocket: WebSocket,
+    services: Services,
+) -> tuple[TokenClaims, Principal, str | None]:
+    identity = websocket.client.host if websocket.client else "unknown"
+    await services.limiter.consume(
+        "websocket-ip", identity, capacity=30, period_seconds=60
+    )
+    origin = websocket.headers.get("origin")
+    if origin and origin not in services.config.ALLOWED_ORIGINS:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Origin not allowed")
+    if (
+        services.config.ENVIRONMENT == "production"
+        and not origin
+        and not websocket.headers.get("authorization")
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Origin required")
+    database_ready = services.database.available or await services.database.ping()
+    if not services.authenticator or not database_ready:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Authentication unavailable")
+    token, selected_protocol = websocket_bearer(websocket)
+    claims = await services.authenticator.verify(token)
+    try:
+        tenant_id = UUID(websocket.query_params.get("tenant_id", str(claims.user_id)))
+    except ValueError:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid tenant identifier") from None
+    principal = await services.database.resolve_principal(claims, tenant_id)
+    if not principal or not principal.can("chat.use"):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Tenant chat access required")
+    await services.limiter.consume(
+        "websocket-connect",
+        f"{tenant_id}:{claims.user_id}",
+        capacity=10,
+        period_seconds=60,
+    )
+    reflected_protocol = (
+        selected_protocol
+        if websocket.headers.get("sec-websocket-protocol")
+        else None
+    )
+    return claims, principal, reflected_protocol
 
 
-@app.websocket("/ws")
-async def websocket_endpoint(ws: WebSocket):
-    """Main voice/text conversation WebSocket.
+async def _handle_websocket(websocket: WebSocket, services: Services) -> None:
+    if not services.accepting:
+        await websocket.close(code=1013)
+        return
+    try:
+        claims, principal, protocol = await _websocket_identity(websocket, services)
+    except HTTPException as exc:
+        await websocket.close(code=4403 if exc.status_code == 403 else 4401)
+        return
+    except (RateLimitExceeded, RuntimeError):
+        await websocket.close(code=4429)
+        return
 
-    Protocol:
-      Browser → Server:
-        - Binary frame: raw PCM audio (16kHz, mono, 16-bit signed LE)
-        - Text JSON: {"type": "text", "text": "..."} — text command
-        - Text JSON: {"type": "audio_end"} — VAD detected end of speech
+    connection_id = uuid4()
+    lease_identity = f"{principal.tenant_id}:{principal.user_id}"
+    try:
+        await services.limiter.acquire(
+            "websocket",
+            lease_identity,
+            str(connection_id),
+            limit=2,
+        )
+    except (RateLimitExceeded, RuntimeError):
+        await websocket.close(code=4429)
+        return
 
-      Server → Browser:
-        - Text JSON: {"type": "status", "status": "listening|processing|speaking"}
-        - Text JSON: {"type": "transcript", "text": "..."}
-        - Text JSON: {"type": "response", "text": "..."}
-        - Text JSON: {"type": "audio_start"}
-        - Binary frame: MP3 audio chunks
-        - Text JSON: {"type": "audio_end"}
-        - Text JSON: {"type": "error", "message": "..."}
-    """
-    await ws.accept()
-    logger.info("WebSocket connected")
-
-    # Per-connection state
+    await websocket.accept(subprotocol=protocol)
+    services.sockets.add(websocket)
+    send_lock = asyncio.Lock()
     audio_buffer = bytearray()
-    conversation_messages: list = []
-    interrupted = False  # flag to signal barge-in
-    memory: SupabaseMemory | None = None
+    history: list = []
+    approvals = ApprovalManager(principal, services.config.APPROVAL_TTL_SECONDS)
+    memory = SupabaseMemory(services.database, principal)
+    active_task: asyncio.Task | None = None
+    active_runtime: AgentRuntime | None = None
+    active_turn_id: UUID | None = None
 
-    # Max audio buffer: 30 seconds @ 16kHz mono 16-bit = 960,000 bytes
-    MAX_AUDIO_BUFFER = 960_000
+    async def send_json(payload: dict[str, Any]) -> None:
+        async with send_lock:
+            await websocket.send_json(payload)
 
-    # ── Initialize persistent memory ──
-    # Session ID from query param or generate a new one
-    session_id = ws.query_params.get("session_id", str(uuid.uuid4()))
-
-    if _supabase_available:
-        try:
-            memory = SupabaseMemory(session_id)
-            await memory.initialize()
-
-            # Set the active memory so tools can access it
-            set_active_memory(memory)
-
-            # Load preferences and inject into conversation context
-            prefs = await memory.get_all_preferences()
-            prefs_text = memory.format_preferences_for_prompt(prefs)
-            conv_count = await memory.get_conversation_count()
-            history_note = (
-                f"This user has {conv_count} previous messages in their conversation history."
-                if conv_count > 0
-                else "This is a new user with no conversation history."
-            )
-
-            # Load recent conversation history for context continuity
-            if conv_count > 0:
-                recent_msgs = await memory.get_recent_conversations(limit=10)
-                if recent_msgs:
-                    conversation_messages.extend(recent_msgs)
-                    logger.info(f"Loaded {len(recent_msgs)} messages from history")
-
-            logger.info(
-                f"Memory initialized: session={session_id}, "
-                f"prefs={len(prefs)}, history={conv_count}"
-            )
-
-            # Set session context for the agent's system prompt
-            if prefs_text or history_note:
-                ctx = SESSION_CONTEXT_TEMPLATE.format(
-                    preferences=prefs_text, history_note=history_note
-                )
-                set_session_context(ctx)
-
-        except Exception as e:
-            logger.warning(f"Memory init failed (non-fatal): {e}")
-            memory = None
-            set_session_context("")
-    else:
-        logger.info("Supabase unavailable - running without persistent memory")
-        set_session_context("")
-
-    async def send_json(data: dict):
-        await ws.send_text(json.dumps(data))
-
-    async def process_text(text: str):
-        """Process a text command through the agent and send response."""
-        nonlocal interrupted
-        if not text.strip():
-            return
-
-        logger.info(f"Processing: {text}")
-        interrupted = False
-        await send_json({"type": "status", "status": "processing"})
-
-        # Store user message in persistent memory
-        if memory:
-            await memory.add_message("user", text)
-            # Ensure tools can access the current session's memory
-            set_active_memory(memory)
-
-        # Log to activity_log table
-        await _log_activity(session_id, "user", text)
-
-        # Add user message and invoke agent
-        conversation_messages.append(HumanMessage(content=text))
-
-        try:
-            result = await asyncio.to_thread(
-                agent.invoke, {"messages": conversation_messages}
-            )
-
-            # Check if interrupted during agent processing
-            if interrupted:
-                logger.info("Response interrupted by user")
-                # Still update conversation history so context isn't lost
-                conversation_messages.clear()
-                conversation_messages.extend(result["messages"])
-                return
-
-            # Extract the final AI response
-            ai_response = ""
-            for msg in result["messages"]:
-                if (
-                    msg.type == "ai"
-                    and msg.content
-                    and not getattr(msg, "tool_calls", None)
-                ):
-                    ai_response = msg.content
-                # Log tool calls to activity_log
-                if msg.type == "tool" and msg.content:
-                    tool_name = getattr(msg, "name", None)
-                    await _log_activity(
-                        session_id, "tool", msg.content, tool_name=tool_name,
-                    )
-
-            # Update conversation history
-            conversation_messages.clear()
-            conversation_messages.extend(result["messages"])
-
-            if ai_response and not interrupted:
-                # Store assistant response in persistent memory
-                if memory:
-                    await memory.add_message("assistant", ai_response)
-
-                # Log to activity_log table
-                await _log_activity(session_id, "assistant", ai_response)
-
-                # Send response text
-                await send_json({"type": "response", "text": ai_response})
-
-                # Generate and send TTS audio
-                await send_json({"type": "status", "status": "speaking"})
-                await send_json({"type": "audio_start"})
-
-                try:
-                    if not interrupted:
-                        audio_bytes = await synthesize_speech(ai_response)
-                        if audio_bytes and not interrupted:
-                            chunk_size = 16384  # 16KB chunks
-                            for i in range(0, len(audio_bytes), chunk_size):
-                                if interrupted:
-                                    break
-                                await ws.send_bytes(audio_bytes[i : i + chunk_size])
-                except Exception as e:
-                    logger.error(f"TTS error: {e}")
-
-                await send_json({"type": "audio_end"})
-            elif not interrupted:
-                await send_json({
-                    "type": "error",
-                    "message": "Agent did not produce a response.",
-                })
-
-        except Exception as e:
-            logger.error(f"Agent error: {e}")
-            # Remove the failed message
-            if conversation_messages:
-                conversation_messages.pop()
-            if not interrupted:
-                await send_json({"type": "error", "message": str(e)})
-
-        if not interrupted:
-            await send_json({"type": "status", "status": "listening"})
+    async def send_bytes(payload: bytes) -> None:
+        async with send_lock:
+            await websocket.send_bytes(payload)
 
     try:
-        while True:
-            message = await ws.receive()
+        await memory.initialize()
+        preferences = await memory.get_all_preferences()
+        history.extend(
+            await memory.get_recent_conversations(
+                limit=services.config.MAX_HISTORY_MESSAGES
+            )
+        )
+        session_context = memory.format_preferences_for_prompt(preferences)
+    except Exception:
+        logger.exception("memory_initialization_failed")
+        session_context = ""
 
-            if message["type"] == "websocket.receive":
-                if "bytes" in message and message["bytes"]:
-                    # Binary frame: accumulate PCM audio (with size limit)
-                    incoming = message["bytes"]
-                    if len(audio_buffer) + len(incoming) <= MAX_AUDIO_BUFFER:
-                        audio_buffer.extend(incoming)
-                    else:
-                        # Buffer full — drop oldest data to make room
-                        overflow = (len(audio_buffer) + len(incoming)) - MAX_AUDIO_BUFFER
-                        del audio_buffer[:overflow]
-                        audio_buffer.extend(incoming)
+    async def refresh_principal() -> Principal:
+        nonlocal principal
+        if claims.expires_at <= datetime.now(timezone.utc):
+            raise PermissionError("access token expired")
+        refreshed = await services.database.resolve_principal(claims, principal.tenant_id)
+        if not refreshed or not refreshed.can("chat.use"):
+            raise PermissionError("tenant membership revoked")
+        principal = refreshed
+        return refreshed
 
-                elif "text" in message and message["text"]:
-                    data = json.loads(message["text"])
-                    msg_type = data.get("type", "")
+    async def speak(text: str, runtime: AgentRuntime, turn_id: UUID) -> None:
+        if not text or runtime.cancellation.is_set():
+            return
+        await send_json(
+            {"type": "audio_start", "turn_id": str(turn_id), "mime": "audio/mpeg"}
+        )
+        total = 0
+        try:
+            async with asyncio.timeout(60):
+                async for chunk in stream_speech(
+                    text[:4_000], runtime.settings.tts_voice
+                ):
+                    if runtime.cancellation.is_set():
+                        raise asyncio.CancelledError
+                    total += len(chunk)
+                    if total > 10 * 1024 * 1024:
+                        raise RuntimeError("TTS output exceeded limit")
+                    await send_bytes(chunk)
+            await send_json({"type": "audio_end", "turn_id": str(turn_id)})
+        except asyncio.CancelledError:
+            await send_json({"type": "audio_cancel", "turn_id": str(turn_id)})
+            raise
+        except Exception:
+            logger.exception("tts_failed turn_id=%s", turn_id)
+            await send_json({"type": "audio_cancel", "turn_id": str(turn_id)})
 
-                    if msg_type == "text":
-                        # Text command — process directly
-                        await process_text(data.get("text", ""))
+    async def log(
+        runtime: AgentRuntime,
+        turn_id: UUID,
+        role: str,
+        content: str,
+        tool_name: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ):
+        await services.database.log_activity(
+            runtime.principal,
+            connection_id=connection_id,
+            turn_id=turn_id,
+            role=role,
+            content=content[:32_000],
+            tool_name=tool_name,
+            metadata=metadata,
+        )
 
-                    elif msg_type == "interrupt":
-                        # Barge-in: user started speaking during response
-                        logger.info("User interrupted — clearing audio buffer")
-                        interrupted = True
-                        audio_buffer.clear()
-
-                    elif msg_type == "audio_end":
-                        # VAD triggered — transcribe accumulated audio
-                        buf_len = len(audio_buffer)
-                        duration_sec = buf_len / (16000 * 2)  # 16kHz, 16-bit mono
-                        logger.info(
-                            f"audio_end received — buffer {buf_len} bytes "
-                            f"({duration_sec:.1f}s of audio)"
+    async def process_text(text: str, turn_id: UUID) -> None:
+        nonlocal history, active_runtime
+        text = text.strip()
+        if not text or len(text) > services.config.MAX_TEXT_CHARS:
+            await send_json(
+                {"type": "error", "code": "invalid_text", "message": "Invalid text length"}
+            )
+            return
+        try:
+            current = await refresh_principal()
+            await services.limiter.consume(
+                "agent-turn",
+                f"{current.tenant_id}:{current.user_id}",
+                capacity=20,
+                period_seconds=60,
+            )
+        except RateLimitExceeded as exc:
+            await send_json(
+                {
+                    "type": "error",
+                    "code": "rate_limited",
+                    "message": "Too many requests",
+                    "retry_after": exc.retry_after,
+                }
+            )
+            return
+        except PermissionError:
+            code = 4401 if claims.expires_at <= datetime.now(timezone.utc) else 4403
+            await websocket.close(code=code)
+            return
+        try:
+            snapshot = AgentSettings.from_dict(
+                await services.database.get_settings(current.tenant_id)
+            )
+        except Exception:
+            logger.exception("settings_snapshot_failed turn_id=%s", turn_id)
+            await send_json(
+                {
+                    "type": "error",
+                    "code": "dependency_unavailable",
+                    "message": "Settings are temporarily unavailable",
+                }
+            )
+            return
+        runtime = AgentRuntime(
+            principal=current,
+            settings=snapshot,
+            approvals=approvals,
+            memory=memory,
+            knowledge=services.knowledge,
+            session_context=session_context,
+        )
+        active_runtime = runtime
+        before_approval = approvals.latest()
+        await send_json(
+            {"type": "status", "status": "processing", "turn_id": str(turn_id)}
+        )
+        await log(runtime, turn_id, "user", text)
+        input_messages = _trim_history(
+            [*history, HumanMessage(content=text)], services.config
+        )
+        input_count = len(input_messages)
+        try:
+            async with services.turn_slots:
+                with runtime_scope(runtime):
+                    async with asyncio.timeout(services.config.TURN_TIMEOUT_SECONDS):
+                        result = await agent.ainvoke(
+                            {"messages": input_messages},
+                            config={"recursion_limit": 20},
                         )
-                        if buf_len > 0:
-                            await send_json({
-                                "type": "status",
-                                "status": "processing",
-                            })
+            if runtime.cancellation.is_set():
+                raise asyncio.CancelledError
+            output_messages = result["messages"]
+            new_messages = output_messages[input_count:]
+            tool_arguments: dict[str, dict] = {}
+            for message in new_messages:
+                if isinstance(message, AIMessage):
+                    for call in message.tool_calls:
+                        tool_arguments[call["id"]] = {
+                            "name": call["name"],
+                            "args": call["args"],
+                        }
+            for message in new_messages:
+                if message.type == "tool":
+                    call = tool_arguments.get(getattr(message, "tool_call_id", ""), {})
+                    await log(
+                        runtime,
+                        turn_id,
+                        "tool",
+                        _message_text(message),
+                        getattr(message, "name", None),
+                        {"arguments": call.get("args", {})},
+                    )
+            response = next(
+                (
+                    _message_text(message)
+                    for message in reversed(new_messages)
+                    if message.type == "ai"
+                    and message.content
+                    and not getattr(message, "tool_calls", None)
+                ),
+                "",
+            )
+            history = _trim_history(output_messages, services.config)
+            if response:
+                await memory.add_turn(text, response)
+                await log(runtime, turn_id, "assistant", response)
+                await send_json(
+                    {"type": "response", "text": response, "turn_id": str(turn_id)}
+                )
+            pending = approvals.latest()
+            if pending and (not before_approval or pending.id != before_approval.id):
+                await send_json(_approval_event(pending))
+                await log(
+                    runtime,
+                    turn_id,
+                    "system",
+                    pending.summary,
+                    pending.tool_name,
+                    {"approval_id": str(pending.id), "status": "pending"},
+                )
+            if response:
+                await send_json(
+                    {"type": "status", "status": "speaking", "turn_id": str(turn_id)}
+                )
+                await speak(response, runtime, turn_id)
+        except asyncio.CancelledError:
+            runtime.cancellation.set()
+            raise
+        except TimeoutError:
+            await send_json(
+                {"type": "error", "code": "turn_timeout", "message": "The turn timed out"}
+            )
+        except RateLimitExceeded as exc:
+            await send_json(
+                {
+                    "type": "error",
+                    "code": "rate_limited",
+                    "message": "Too many requests",
+                    "retry_after": exc.retry_after,
+                }
+            )
+        except PermissionError:
+            code = 4401 if claims.expires_at <= datetime.now(timezone.utc) else 4403
+            await websocket.close(code=code)
+        except Exception:
+            logger.exception("agent_turn_failed turn_id=%s", turn_id)
+            await send_json(
+                {
+                    "type": "error",
+                    "code": "agent_error",
+                    "message": "The request could not be completed",
+                }
+            )
+        finally:
+            if not runtime.cancellation.is_set():
+                await send_json(
+                    {"type": "status", "status": "listening", "turn_id": str(turn_id)}
+                )
 
-                            # Take a snapshot and clear immediately
-                            audio_snapshot = bytes(audio_buffer)
-                            audio_buffer.clear()
-                            interrupted = False
+    async def process_audio(audio: bytes, turn_id: UUID) -> None:
+        await send_json(
+            {"type": "status", "status": "processing", "turn_id": str(turn_id)}
+        )
+        try:
+            async with services.stt_slots:
+                transcript = await asyncio.wait_for(
+                    asyncio.to_thread(transcribe_audio, audio),
+                    timeout=30,
+                )
+            if not transcript:
+                await send_json(
+                    {"type": "status", "status": "listening", "turn_id": str(turn_id)}
+                )
+                return
+            await send_json(
+                {"type": "transcript", "text": transcript, "turn_id": str(turn_id)}
+            )
+            await process_text(transcript, turn_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("stt_failed turn_id=%s", turn_id)
+            await send_json(
+                {
+                    "type": "error",
+                    "code": "transcription_failed",
+                    "message": "Transcription failed",
+                }
+            )
 
-                            # Audio diagnostics
-                            n_samples = len(audio_snapshot) // 2
-                            if n_samples > 0:
-                                samples = struct.unpack(f"<{n_samples}h", audio_snapshot)
-                                max_amp = max(abs(s) for s in samples)
-                                rms = math.sqrt(sum(s * s for s in samples) / n_samples)
-                                logger.info(
-                                    f"Audio stats: {n_samples} samples, "
-                                    f"max_amp={max_amp}, rms={rms:.1f}, "
-                                    f"max_pct={max_amp/32768*100:.1f}%"
-                                )
+    async def execute_approval(decision: ApprovalDecision, turn_id: UUID) -> None:
+        nonlocal active_runtime
+        try:
+            current = await refresh_principal()
+            if not current.can("azure.mutate"):
+                raise PermissionError("mutation permission revoked")
+            item, grant = approvals.decide(decision.id, decision.approve)
+        except (PermissionError, ValueError):
+            await send_json(
+                {
+                    "type": "approval_result",
+                    "id": str(decision.id),
+                    "status": "expired",
+                    "turn_id": str(turn_id),
+                }
+            )
+            return
+        snapshot = AgentSettings.from_dict(
+            await services.database.get_settings(current.tenant_id)
+        )
+        runtime = AgentRuntime(
+            principal=current,
+            settings=snapshot,
+            approvals=approvals,
+            memory=memory,
+            knowledge=services.knowledge,
+            session_context=session_context,
+        )
+        active_runtime = runtime
+        if grant is None:
+            await send_json(
+                {
+                    "type": "approval_result",
+                    "id": str(item.id),
+                    "status": "rejected",
+                    "turn_id": str(turn_id),
+                }
+            )
+            await log(
+                runtime,
+                turn_id,
+                "system",
+                item.summary,
+                item.tool_name,
+                {"approval_id": str(item.id), "status": "rejected"},
+            )
+            return
 
-                            try:
-                                transcript = await asyncio.to_thread(
-                                    transcribe_audio, audio_snapshot
-                                )
+        await send_json(
+            {"type": "status", "status": "processing", "turn_id": str(turn_id)}
+        )
+        with runtime_scope(runtime):
+            result = await asyncio.to_thread(
+                execute_approved_vm_action,
+                item.tool_name,
+                dict(item.arguments),
+                grant,
+            )
+        await log(
+            runtime,
+            turn_id,
+            "tool",
+            result,
+            item.tool_name,
+            {
+                "approval_id": str(item.id),
+                "status": "executed",
+                "arguments": dict(item.arguments),
+            },
+        )
+        await send_json(
+            {
+                "type": "approval_result",
+                "id": str(item.id),
+                "status": "executed",
+                "message": result,
+                "turn_id": str(turn_id),
+            }
+        )
+        await send_json({"type": "response", "text": result, "turn_id": str(turn_id)})
+        await speak(result, runtime, turn_id)
+        await send_json(
+            {"type": "status", "status": "listening", "turn_id": str(turn_id)}
+        )
 
-                                if transcript:
-                                    await send_json({
-                                        "type": "transcript",
-                                        "text": transcript,
-                                    })
-                                    await process_text(transcript)
-                                else:
-                                    logger.info("No speech detected in audio")
-                                    await send_json({
-                                        "type": "status",
-                                        "status": "listening",
-                                    })
-                            except Exception as e:
-                                logger.error(f"STT error: {e}")
-                                await send_json({
-                                    "type": "error",
-                                    "message": f"Transcription failed. Please try again.",
-                                })
-                                await send_json({
-                                    "type": "status",
-                                    "status": "listening",
-                                })
-                        else:
-                            await send_json({
-                                "type": "status",
-                                "status": "listening",
-                            })
+    async def cancel_active(reason: str) -> None:
+        nonlocal active_task, active_runtime, active_turn_id
+        if active_runtime:
+            active_runtime.cancellation.set()
+        if active_task and not active_task.done():
+            active_task.cancel()
+            with suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(active_task, timeout=1)
+        if active_turn_id:
+            with suppress(Exception):
+                await send_json(
+                    {
+                        "type": "audio_cancel",
+                        "turn_id": str(active_turn_id),
+                        "reason": reason,
+                    }
+                )
+        active_task = None
+        active_runtime = None
+        active_turn_id = None
 
-                    elif msg_type == "clear":
-                        # Reset conversation
-                        conversation_messages.clear()
-                        await send_json({
-                            "type": "status",
-                            "status": "listening",
-                        })
+    async def launch(coroutine, turn_id: UUID) -> None:
+        nonlocal active_task, active_runtime, active_turn_id
+        await cancel_active("superseded")
+        active_turn_id = turn_id
+        active_task = asyncio.create_task(coroutine)
 
-            elif message["type"] == "websocket.disconnect":
+        def consume_result(task: asyncio.Task):
+            nonlocal active_task, active_runtime, active_turn_id
+            with suppress(asyncio.CancelledError):
+                exception = task.exception()
+                if exception:
+                    logger.error("websocket_task_failed: %s", exception)
+            if active_task is task:
+                active_task = None
+                active_runtime = None
+                active_turn_id = None
+
+        active_task.add_done_callback(consume_result)
+
+    try:
+        await send_json({"type": "status", "status": "listening"})
+        while True:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
                 break
+            if message.get("bytes") is not None:
+                incoming = message["bytes"]
+                if not incoming:
+                    continue
+                if (
+                    len(incoming) > services.config.MAX_AUDIO_FRAME_BYTES
+                    or len(incoming) % 2
+                ):
+                    audio_buffer.clear()
+                    await send_json(
+                        {
+                            "type": "error",
+                            "code": "invalid_audio_frame",
+                            "message": "Invalid audio frame",
+                        }
+                    )
+                    continue
+                if len(audio_buffer) + len(incoming) > services.config.MAX_AUDIO_BYTES:
+                    audio_buffer.clear()
+                    await send_json(
+                        {
+                            "type": "error",
+                            "code": "audio_too_long",
+                            "message": "Audio exceeded the 30 second limit",
+                        }
+                    )
+                    continue
+                audio_buffer.extend(incoming)
+                continue
 
+            raw = message.get("text") or ""
+            if not raw or len(raw) > services.config.MAX_TEXT_CHARS + 1_024:
+                await send_json(
+                    {"type": "error", "code": "invalid_message", "message": "Invalid message"}
+                )
+                continue
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                await send_json(
+                    {"type": "error", "code": "invalid_json", "message": "Invalid JSON"}
+                )
+                continue
+            message_type = data.get("type")
+            if message_type == "text":
+                turn_id = uuid4()
+                await launch(process_text(str(data.get("text", "")), turn_id), turn_id)
+            elif message_type in {"interrupt", "speech_start"}:
+                await cancel_active("interrupted")
+                await send_json(
+                    {
+                        "type": "status",
+                        "status": "recording" if message_type == "speech_start" else "listening",
+                    }
+                )
+            elif message_type == "audio_end":
+                audio = bytes(audio_buffer)
+                audio_buffer.clear()
+                if audio:
+                    turn_id = uuid4()
+                    await launch(process_audio(audio, turn_id), turn_id)
+            elif message_type == "clear":
+                await cancel_active("cleared")
+                history.clear()
+                await memory.clear_conversations()
+                await send_json({"type": "cleared"})
+                await send_json({"type": "status", "status": "listening"})
+            elif message_type == "approval_decision":
+                try:
+                    decision = ApprovalDecision.model_validate(
+                        {"id": data.get("id"), "approve": data.get("approve")}
+                    )
+                except ValueError:
+                    await send_json(
+                        {
+                            "type": "error",
+                            "code": "invalid_approval",
+                            "message": "Invalid approval decision",
+                        }
+                    )
+                    continue
+                turn_id = uuid4()
+                await launch(execute_approval(decision, turn_id), turn_id)
+            else:
+                await send_json(
+                    {
+                        "type": "error",
+                        "code": "unsupported_message",
+                        "message": "Unsupported message type",
+                    }
+                )
     except WebSocketDisconnect:
-        logger.info("WebSocket disconnected")
-    except Exception as e:
-        logger.error(f"WebSocket error: {e}")
+        pass
+    except Exception:
+        logger.exception("websocket_failed connection_id=%s", connection_id)
     finally:
-        logger.info("WebSocket connection closed")
+        await cancel_active("disconnected")
+        services.sockets.discard(websocket)
+        await services.limiter.release(
+            "websocket", lease_identity, str(connection_id)
+        )
 
 
-# ──────────────────────────── Entry Point ────────────────────────────
+app = create_app()
+
 
 if __name__ == "__main__":
     import uvicorn
@@ -640,5 +1189,7 @@ if __name__ == "__main__":
         "backend.main:app",
         host=settings.HOST,
         port=settings.PORT,
-        reload=True,
+        reload=settings.ENVIRONMENT == "development",
+        ws_max_size=settings.MAX_AUDIO_FRAME_BYTES + 1_024,
+        timeout_graceful_shutdown=30,
     )

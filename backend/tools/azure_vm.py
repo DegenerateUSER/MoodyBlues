@@ -1,187 +1,189 @@
-"""
-MoodyBlues — Azure Virtual Machine tools for the LangGraph agent.
+"""Tenant-scoped Azure Virtual Machine tools."""
 
-Tools:
-  - list_azure_vms: List all VMs across all resource groups
-  - get_vm_details: Get detailed info about a specific VM
-  - start_azure_vm: Start a stopped/deallocated VM
-  - stop_azure_vm: Deallocate a running VM
-"""
+from __future__ import annotations
 
-from langchain_core.tools import tool
+from functools import lru_cache
+from typing import Any
+
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.mgmt.compute import ComputeManagementClient
-from azure.core.exceptions import ResourceNotFoundError, HttpResponseError
+from langchain_core.tools import tool
 
 from backend.config import settings
+from backend.runtime import ApprovalGrant, validate_grant
+from backend.tools.azure_common import (
+    azure_runtime,
+    credential,
+    request_options,
+    resource_group_from_id,
+    validate_resource_group,
+    validate_vm_name,
+)
 
-
-def _get_compute_client() -> ComputeManagementClient:
-    """Create an authenticated ComputeManagementClient."""
-    credential = settings.get_azure_credential()
-    return ComputeManagementClient(credential, settings.AZURE_SUBSCRIPTION_ID)
+@lru_cache(maxsize=32)
+def _get_compute_client(subscription_id: str) -> ComputeManagementClient:
+    return ComputeManagementClient(credential(), subscription_id)
 
 
 def _get_power_state(statuses: list) -> str:
-    """Extract the power state from a VM's instance view statuses."""
     for status in statuses:
-        if status.code.startswith("PowerState/"):
+        if status.code and status.code.startswith("PowerState/"):
             return status.code.replace("PowerState/", "")
     return "unknown"
 
 
 @tool
 def list_azure_vms() -> str:
-    """List all Azure Virtual Machines in the subscription with their name, resource group, location, and power state."""
+    """List VMs in the tenant's allowed subscription and resource groups."""
+
     try:
-        client = _get_compute_client()
-        vms = list(client.virtual_machines.list_all())
-
+        runtime, subscription_id = azure_runtime()
+        client = _get_compute_client(subscription_id)
+        vms = [
+            vm
+            for vm in client.virtual_machines.list_all(
+                status_only="true", **request_options()
+            )
+            if runtime.principal.allows_resource_group(resource_group_from_id(vm.id))
+        ]
         if not vms:
-            return "No virtual machines found in this subscription."
+            return "No virtual machines found in this tenant's Azure scope."
 
-        results = []
+        output = []
         for vm in vms:
-            # Resource group is extracted from the VM's ID
-            # ID format: /subscriptions/.../resourceGroups/<rg>/providers/...
-            rg = vm.id.split("/resourceGroups/")[1].split("/")[0]
-
-            # Get instance view for power state
-            try:
-                instance_view = client.virtual_machines.instance_view(rg, vm.name)
-                power_state = _get_power_state(instance_view.statuses)
-            except Exception:
-                power_state = "unknown"
-
-            results.append(
-                f"• **{vm.name}** | Resource Group: {rg} | "
+            resource_group = resource_group_from_id(vm.id)
+            power_state = (
+                _get_power_state(vm.instance_view.statuses)
+                if vm.instance_view and vm.instance_view.statuses
+                else "unknown"
+            )
+            output.append(
+                f"• **{vm.name}** | Resource Group: {resource_group} | "
                 f"Location: {vm.location} | State: {power_state}"
             )
-
-        return f"Found {len(vms)} VM(s):\n" + "\n".join(results)
-
-    except HttpResponseError as e:
-        return f"Azure API error: {e.message}"
-    except Exception as e:
-        return f"Error listing VMs: {str(e)}"
+        return f"Found {len(vms)} VM(s):\n" + "\n".join(output)
+    except (HttpResponseError, ValueError, PermissionError) as exc:
+        return f"Unable to list VMs: {exc}"
 
 
 @tool
 def get_vm_details(resource_group: str, vm_name: str) -> str:
-    """Get detailed information about a specific Azure VM including size, OS, IP address, and status.
+    """Get a VM's size, OS, disks, network interfaces, tags, and status."""
 
-    Args:
-        resource_group: The name of the resource group containing the VM.
-        vm_name: The name of the virtual machine.
-    """
     try:
-        client = _get_compute_client()
-
-        # Get VM with instance view
+        runtime, subscription_id = azure_runtime()
+        resource_group = validate_resource_group(runtime, resource_group)
+        vm_name = validate_vm_name(vm_name)
+        client = _get_compute_client(subscription_id)
         vm = client.virtual_machines.get(
-            resource_group, vm_name, expand="instanceView"
+            resource_group,
+            vm_name,
+            expand="instanceView",
+            **request_options(),
         )
-
-        # Basic info
-        os_type = vm.storage_profile.os_disk.os_type if vm.storage_profile.os_disk else "unknown"
-        vm_size = vm.hardware_profile.vm_size if vm.hardware_profile else "unknown"
-
-        # Power state
-        power_state = "unknown"
-        if vm.instance_view and vm.instance_view.statuses:
-            power_state = _get_power_state(vm.instance_view.statuses)
-
-        # OS disk
-        os_disk_name = vm.storage_profile.os_disk.name if vm.storage_profile.os_disk else "N/A"
-        os_disk_size = vm.storage_profile.os_disk.disk_size_gb if vm.storage_profile.os_disk else "N/A"
-
-        # Network interfaces
-        nic_ids = []
-        if vm.network_profile and vm.network_profile.network_interfaces:
-            nic_ids = [nic.id.split("/")[-1] for nic in vm.network_profile.network_interfaces]
-
-        # Data disks
-        data_disk_count = len(vm.storage_profile.data_disks) if vm.storage_profile.data_disks else 0
-
-        details = (
-            f"**{vm.name}** — Details\n"
-            f"• Resource Group: {resource_group}\n"
-            f"• Location: {vm.location}\n"
-            f"• Size: {vm_size}\n"
-            f"• OS: {os_type}\n"
-            f"• Power State: {power_state}\n"
-            f"• OS Disk: {os_disk_name} ({os_disk_size} GB)\n"
-            f"• Data Disks: {data_disk_count}\n"
-            f"• NICs: {', '.join(nic_ids) if nic_ids else 'None'}"
+        os_disk = vm.storage_profile.os_disk
+        power_state = (
+            _get_power_state(vm.instance_view.statuses)
+            if vm.instance_view and vm.instance_view.statuses
+            else "unknown"
         )
-
-        # Tags
+        nic_ids = [
+            nic.id.rsplit("/", 1)[-1]
+            for nic in (vm.network_profile.network_interfaces or [])
+        ] if vm.network_profile else []
+        details = [
+            f"**{vm.name}** — Details",
+            f"• Resource Group: {resource_group}",
+            f"• Location: {vm.location}",
+            f"• Size: {vm.hardware_profile.vm_size if vm.hardware_profile else 'unknown'}",
+            f"• OS: {os_disk.os_type if os_disk else 'unknown'}",
+            f"• Power State: {power_state}",
+            f"• OS Disk: {os_disk.name if os_disk else 'N/A'} "
+            f"({os_disk.disk_size_gb if os_disk else 'N/A'} GB)",
+            f"• Data Disks: {len(vm.storage_profile.data_disks or [])}",
+            f"• NICs: {', '.join(nic_ids) if nic_ids else 'None'}",
+        ]
         if vm.tags:
-            tag_str = ", ".join(f"{k}={v}" for k, v in vm.tags.items())
-            details += f"\n• Tags: {tag_str}"
-
-        return details
-
+            details.append("• Tags: " + ", ".join(f"{key}={value}" for key, value in vm.tags.items()))
+        return "\n".join(details)
     except ResourceNotFoundError:
         return f"VM '{vm_name}' not found in resource group '{resource_group}'."
-    except HttpResponseError as e:
-        return f"Azure API error: {e.message}"
-    except Exception as e:
-        return f"Error getting VM details: {str(e)}"
+    except (HttpResponseError, ValueError, PermissionError) as exc:
+        return f"Unable to get VM details: {exc}"
 
 
 @tool
 def start_azure_vm(resource_group: str, vm_name: str) -> str:
-    """Start a stopped or deallocated Azure VM. This is a destructive action — the agent should confirm with the user before calling this.
+    """Request explicit user approval to start a stopped Azure VM."""
 
-    Args:
-        resource_group: The name of the resource group containing the VM.
-        vm_name: The name of the virtual machine to start.
-    """
-    try:
-        client = _get_compute_client()
-
-        # Verify VM exists first
-        try:
-            client.virtual_machines.get(resource_group, vm_name)
-        except ResourceNotFoundError:
-            return f"VM '{vm_name}' not found in resource group '{resource_group}'."
-
-        # Start the VM (this is a long-running operation)
-        poller = client.virtual_machines.begin_start(resource_group, vm_name)
-        poller.result()  # Wait for completion
-
-        return f"VM '{vm_name}' in resource group '{resource_group}' has been started successfully."
-
-    except HttpResponseError as e:
-        return f"Azure API error starting VM: {e.message}"
-    except Exception as e:
-        return f"Error starting VM '{vm_name}': {str(e)}"
+    return _request_vm_approval("start_azure_vm", resource_group, vm_name)
 
 
 @tool
 def stop_azure_vm(resource_group: str, vm_name: str) -> str:
-    """Stop and deallocate an Azure VM. This stops billing for compute. This is a destructive action — the agent should confirm with the user before calling this.
+    """Request explicit user approval to stop and deallocate an Azure VM."""
 
-    Args:
-        resource_group: The name of the resource group containing the VM.
-        vm_name: The name of the virtual machine to stop and deallocate.
-    """
+    return _request_vm_approval("stop_azure_vm", resource_group, vm_name)
+
+
+def _request_vm_approval(tool_name: str, resource_group: str, vm_name: str) -> str:
     try:
-        client = _get_compute_client()
+        runtime, _ = azure_runtime("azure.mutate")
+        resource_group = validate_resource_group(runtime, resource_group)
+        vm_name = validate_vm_name(vm_name)
+        verb = "Start" if tool_name == "start_azure_vm" else "Stop and deallocate"
+        approval = runtime.approvals.request(
+            tool_name,
+            {"resource_group": resource_group, "vm_name": vm_name},
+            f"{verb} VM '{vm_name}' in resource group '{resource_group}'",
+        )
+        return (
+            f"Approval required (request {approval.id}). "
+            "Do not claim the operation completed."
+        )
+    except (ValueError, PermissionError) as exc:
+        return f"Unable to request VM operation: {exc}"
 
-        # Verify VM exists first
+
+def execute_approved_vm_action(
+    tool_name: str,
+    arguments: dict[str, Any],
+    grant: ApprovalGrant,
+) -> str:
+    """Execute immutable server-stored arguments after one-time approval."""
+
+    runtime = validate_grant(grant, tool_name, arguments)
+    _, subscription_id = azure_runtime("azure.mutate")
+    resource_group = validate_resource_group(runtime, str(arguments["resource_group"]))
+    vm_name = validate_vm_name(str(arguments["vm_name"]))
+    client = _get_compute_client(subscription_id)
+
+    try:
+        client.virtual_machines.get(resource_group, vm_name, **request_options())
+        if runtime.cancellation.is_set():
+            return "Operation was cancelled before Azure accepted it."
+        if tool_name == "start_azure_vm":
+            poller = client.virtual_machines.begin_start(
+                resource_group, vm_name, **request_options()
+            )
+            completed = f"VM '{vm_name}' was started."
+        elif tool_name == "stop_azure_vm":
+            poller = client.virtual_machines.begin_deallocate(
+                resource_group, vm_name, **request_options()
+            )
+            completed = f"VM '{vm_name}' was stopped and deallocated."
+        else:
+            raise ValueError("Unsupported approved operation.")
+
         try:
-            client.virtual_machines.get(resource_group, vm_name)
-        except ResourceNotFoundError:
-            return f"VM '{vm_name}' not found in resource group '{resource_group}'."
-
-        # Deallocate the VM (stops billing — preferred over just power off)
-        poller = client.virtual_machines.begin_deallocate(resource_group, vm_name)
-        poller.result()  # Wait for completion
-
-        return f"VM '{vm_name}' in resource group '{resource_group}' has been stopped and deallocated."
-
-    except HttpResponseError as e:
-        return f"Azure API error stopping VM: {e.message}"
-    except Exception as e:
-        return f"Error stopping VM '{vm_name}': {str(e)}"
+            poller.result(timeout=settings.AZURE_OPERATION_TIMEOUT_SECONDS)
+            return completed
+        except TimeoutError:
+            return (
+                f"Azure accepted the {tool_name} operation for VM '{vm_name}', "
+                "but it is still in progress."
+            )
+    except ResourceNotFoundError:
+        return f"VM '{vm_name}' no longer exists in resource group '{resource_group}'."
+    except HttpResponseError as exc:
+        return f"Azure rejected the approved operation: {exc.message}"

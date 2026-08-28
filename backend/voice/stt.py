@@ -8,6 +8,8 @@ audio buffers when the user stops speaking.
 
 import io
 import logging
+import random
+import threading
 import time
 import wave
 
@@ -19,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 # Singleton Deepgram client
 _client: DeepgramClient | None = None
+_client_lock = threading.Lock()
 
 # Retry settings
 MAX_RETRIES = 2
@@ -28,8 +31,12 @@ RETRY_DELAY = 0.5  # seconds
 def _get_client() -> DeepgramClient:
     """Get or create the Deepgram client."""
     global _client
+    if not settings.DEEPGRAM_API_KEY:
+        raise RuntimeError("Deepgram is not configured")
     if _client is None:
-        _client = DeepgramClient(api_key=settings.DEEPGRAM_API_KEY)
+        with _client_lock:
+            if _client is None:
+                _client = DeepgramClient(api_key=settings.DEEPGRAM_API_KEY)
     return _client
 
 
@@ -63,6 +70,7 @@ def transcribe_audio(
     Returns:
         Transcribed text, or empty string if no speech detected.
     """
+    global _client
     if not audio_bytes:
         return ""
 
@@ -103,22 +111,23 @@ def transcribe_audio(
 
         except Exception as e:
             last_error = e
-            error_msg = str(e).lower()
-            is_transient = any(
+            error_msg = str(e).casefold()
+            status_code = getattr(e, "status_code", None)
+            is_transient = status_code in {408, 429, 500, 502, 503, 504} or any(
                 kw in error_msg
                 for kw in ["disconnect", "timeout", "connection", "reset", "eof"]
             )
 
             if is_transient and attempt < MAX_RETRIES:
-                wait = RETRY_DELAY * (attempt + 1)
+                wait = random.uniform(0, RETRY_DELAY * (2**attempt))
                 logger.warning(
                     f"Deepgram transient error (attempt {attempt + 1}/{MAX_RETRIES + 1}): {e}. "
                     f"Retrying in {wait}s..."
                 )
                 time.sleep(wait)
                 # Re-create client in case connection pool is stale
-                global _client
-                _client = None
+                with _client_lock:
+                    _client = None
                 client = _get_client()
             else:
                 break

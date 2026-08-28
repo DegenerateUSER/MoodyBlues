@@ -1,106 +1,77 @@
-"""
-MoodyBlues — Azure Monitor tools for the LangGraph agent.
+"""Tenant-scoped Azure Monitor tools."""
 
-Tools:
-  - get_vm_cpu_usage: Get CPU percentage for a VM over the last hour
-"""
+from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
-from langchain_core.tools import tool
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.mgmt.monitor import MonitorManagementClient
-from azure.core.exceptions import ResourceNotFoundError, HttpResponseError
+from langchain_core.tools import tool
 
-from backend.config import settings
+from backend.tools.azure_common import (
+    azure_runtime,
+    credential,
+    request_options,
+    validate_resource_group,
+    validate_vm_name,
+)
 
 
-def _get_monitor_client() -> MonitorManagementClient:
-    """Create an authenticated MonitorManagementClient."""
-    credential = settings.get_azure_credential()
-    return MonitorManagementClient(credential, settings.AZURE_SUBSCRIPTION_ID)
+@lru_cache(maxsize=32)
+def _monitor_client(subscription_id: str) -> MonitorManagementClient:
+    return MonitorManagementClient(credential(), subscription_id)
 
 
 @tool
 def get_vm_cpu_usage(resource_group: str, vm_name: str) -> str:
-    """Get the average CPU usage percentage for an Azure VM over the last 1 hour, sampled every 5 minutes.
+    """Get average VM CPU usage over the last hour in five-minute intervals."""
 
-    Args:
-        resource_group: The name of the resource group containing the VM.
-        vm_name: The name of the virtual machine.
-    """
     try:
-        client = _get_monitor_client()
-
-        # Build the resource URI for the VM
+        runtime, subscription_id = azure_runtime()
+        resource_group = validate_resource_group(runtime, resource_group)
+        vm_name = validate_vm_name(vm_name)
         resource_uri = (
-            f"/subscriptions/{settings.AZURE_SUBSCRIPTION_ID}"
-            f"/resourceGroups/{resource_group}"
+            f"/subscriptions/{subscription_id}/resourceGroups/{resource_group}"
             f"/providers/Microsoft.Compute/virtualMachines/{vm_name}"
         )
-
-        # Time range: last 1 hour
         end_time = datetime.now(timezone.utc)
         start_time = end_time - timedelta(hours=1)
-        timespan = f"{start_time.isoformat()}/{end_time.isoformat()}"
-
-        # Query CPU metric
-        metrics = client.metrics.list(
+        metrics = _monitor_client(subscription_id).metrics.list(
             resource_uri=resource_uri,
             metricnames="Percentage CPU",
-            timespan=timespan,
-            interval="PT5M",  # 5-minute intervals
+            timespan=f"{start_time.isoformat()}/{end_time.isoformat()}",
+            interval="PT5M",
             aggregation="Average",
+            **request_options(),
         )
-
-        # Parse the metric data
-        data_points = []
-        for metric in metrics.value:
-            for ts in metric.timeseries:
-                for dp in ts.data:
-                    if dp.average is not None:
-                        data_points.append(
-                            {
-                                "time": dp.time_stamp.strftime("%H:%M"),
-                                "cpu": round(dp.average, 1),
-                            }
-                        )
-
-        if not data_points:
-            return (
-                f"No CPU data available for VM '{vm_name}' in the last hour. "
-                "The VM may be deallocated or metrics may not be enabled."
-            )
-
-        # Calculate overall average
-        avg_cpu = sum(dp["cpu"] for dp in data_points) / len(data_points)
-
-        # Build response
-        lines = [
-            f"**CPU Usage for '{vm_name}'** (last 1 hour, 5-min intervals):",
-            f"• Overall Average: {avg_cpu:.1f}%",
-            "",
-            "Time  | CPU %",
-            "------|------",
+        points = [
+            {"time": point.time_stamp.strftime("%H:%M"), "cpu": round(point.average, 1)}
+            for metric in metrics.value
+            for series in metric.timeseries
+            for point in series.data
+            if point.average is not None
         ]
-        for dp in data_points:
-            bar = "█" * int(dp["cpu"] / 5)  # Simple visual bar
-            lines.append(f"{dp['time']} | {dp['cpu']:5.1f}% {bar}")
-
-        # Add a quick assessment
-        if avg_cpu < 10:
-            lines.append(f"\n💤 VM is mostly idle (avg {avg_cpu:.1f}%).")
-        elif avg_cpu < 50:
-            lines.append(f"\n✅ Normal load (avg {avg_cpu:.1f}%).")
-        elif avg_cpu < 80:
-            lines.append(f"\n⚠️ Moderate load (avg {avg_cpu:.1f}%).")
-        else:
-            lines.append(f"\n🔥 High CPU usage (avg {avg_cpu:.1f}%)! Consider scaling up.")
-
+        if not points:
+            return (
+                f"No CPU data is available for VM '{vm_name}' in the last hour. "
+                "It may be deallocated."
+            )
+        average = sum(point["cpu"] for point in points) / len(points)
+        lines = [
+            f"**CPU Usage for '{vm_name}'** (last hour):",
+            f"• Overall Average: {average:.1f}%",
+            "",
+            "Time | CPU %",
+            "-----|------",
+            *[
+                f"{point['time']} | {point['cpu']:5.1f}% "
+                f"{'█' * min(int(point['cpu'] / 5), 20)}"
+                for point in points
+            ],
+        ]
         return "\n".join(lines)
-
     except ResourceNotFoundError:
         return f"VM '{vm_name}' not found in resource group '{resource_group}'."
-    except HttpResponseError as e:
-        return f"Azure Monitor API error: {e.message}"
-    except Exception as e:
-        return f"Error getting CPU metrics: {str(e)}"
+    except (HttpResponseError, ValueError, PermissionError) as exc:
+        return f"Unable to get CPU metrics: {exc}"
