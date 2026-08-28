@@ -59,7 +59,20 @@ jobs:
           --build-arg VITE_SUPABASE_URL=https://example.supabase.co
           --build-arg VITE_SUPABASE_PUBLISHABLE_KEY=test-publishable-key
           --tag moodyblues:${GITHUB_SHA}
-          --sbom=true
-          --provenance=mode=max
           --load
           .
+      - name: Smoke test final image
+        run: |
+          set -euo pipefail
+          trap 'docker logs moodyblues-smoke || true; docker rm -f moodyblues-smoke || true' EXIT
+          docker run --detach --name moodyblues-smoke \
+            --read-only --tmpfs /tmp:size=128m,noexec,nosuid \
+            --publish 127.0.0.1:18000:8000 \
+            --env ENVIRONMENT=development \
+            --env HOST=0.0.0.0 \
+            moodyblues:${GITHUB_SHA}
+          for attempt in {1..30}; do
+            curl --fail --silent http://127.0.0.1:18000/livez && exit 0
+            sleep 1
+          done
+          exit 1
