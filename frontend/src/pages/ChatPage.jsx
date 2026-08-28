@@ -17,16 +17,18 @@ export default function ChatPage() {
     messages,
     isConnected,
     isSpeechActive,
+    micActive,
+    pendingApproval,
     connect,
     disconnect,
     sendText,
     startMic,
     stopMic,
     clearMessages,
+    decideApproval,
   } = useWebSocket()
 
   const [input, setInput] = useState('')
-  const [micActive, setMicActive] = useState(false)
   const messagesEndRef = useRef(null)
 
   // Auto-scroll to bottom
@@ -49,10 +51,8 @@ export default function ChatPage() {
   const toggleMic = async () => {
     if (micActive) {
       stopMic()
-      setMicActive(false)
     } else {
       await startMic()
-      setMicActive(true)
     }
   }
 
@@ -90,6 +90,26 @@ export default function ChatPage() {
 
       {/* Messages */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        {pendingApproval && (
+          <div className="alert alert-warning max-w-3xl mx-auto">
+            <div className="flex-1">
+              <div className="font-semibold">Azure approval required</div>
+              <div className="text-sm">{pendingApproval.summary}</div>
+            </div>
+            <button
+              className="btn btn-sm btn-ghost"
+              onClick={() => decideApproval(false)}
+            >
+              Reject
+            </button>
+            <button
+              className="btn btn-sm btn-error"
+              onClick={() => decideApproval(true)}
+            >
+              Approve
+            </button>
+          </div>
+        )}
         {messages.length === 0 && (
           <div className="flex flex-col items-center justify-center h-full text-base-content/40">
             <span className="text-5xl mb-4">🎙️</span>

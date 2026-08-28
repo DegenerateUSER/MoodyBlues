@@ -19,6 +19,7 @@ export default function KnowledgePage() {
 
   const loadDocs = useCallback(async () => {
     setLoading(true)
+    setError(null)
     try {
       const res = await getKnowledge()
       setDocs(res.data.documents || [])
@@ -38,7 +39,11 @@ export default function KnowledgePage() {
   }, [loadDocs])
 
   const onDrop = useCallback(
-    async (acceptedFiles) => {
+    async (acceptedFiles, rejectedFiles) => {
+      if (rejectedFiles.length) {
+        setError('A file was rejected. Use PDF, TXT, or MD up to 10 MB.')
+        return
+      }
       if (acceptedFiles.length === 0) return
 
       setUploading(true)
@@ -49,9 +54,9 @@ export default function KnowledgePage() {
       try {
         for (const file of acceptedFiles) {
           await uploadKnowledge(file, (progressEvent) => {
-            const pct = Math.round(
-              (progressEvent.loaded * 100) / progressEvent.total,
-            )
+            const pct = progressEvent.total
+              ? Math.round((progressEvent.loaded * 100) / progressEvent.total)
+              : 0
             setUploadProgress(pct)
           })
         }
@@ -91,6 +96,8 @@ export default function KnowledgePage() {
       'text/markdown': ['.md'],
     },
     disabled: uploading,
+    maxSize: 10 * 1024 * 1024,
+    maxFiles: 5,
   })
 
   return (
