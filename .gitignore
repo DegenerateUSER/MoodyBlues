@@ -7,11 +7,17 @@ venv/
 .venv/
 env/
 *.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.cache/
 dist/
 build/
 
 # Environment variables (NEVER commit)
-.env
+.env*
+!.env.example
 
 # IDE
 .vscode/

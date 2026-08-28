@@ -1,145 +1,150 @@
-"""
-MoodyBlues — Azure Storage tools for the LangGraph agent.
+"""Tenant-scoped Azure Storage tools with trusted endpoint resolution."""
 
-Tools:
-  - list_storage_accounts: List all storage accounts in the subscription
-  - list_containers: List containers in a storage account
-  - list_blobs: List blobs in a specific container
-"""
+from __future__ import annotations
 
-from langchain_core.tools import tool
+import logging
+import re
+from functools import lru_cache
+from itertools import islice
+from urllib.parse import urlsplit
+
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.mgmt.storage import StorageManagementClient
 from azure.storage.blob import BlobServiceClient
-from azure.core.exceptions import ResourceNotFoundError, HttpResponseError
+from langchain_core.tools import tool
 
-from backend.config import settings
+from backend.tools.azure_common import (
+    azure_runtime,
+    credential,
+    request_options,
+    resource_group_from_id,
+    validate_storage_account,
+)
+
+_CONTAINER_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$")
+logger = logging.getLogger(__name__)
 
 
-def _get_storage_mgmt_client() -> StorageManagementClient:
-    """Create an authenticated StorageManagementClient."""
-    credential = settings.get_azure_credential()
-    return StorageManagementClient(credential, settings.AZURE_SUBSCRIPTION_ID)
+@lru_cache(maxsize=32)
+def _management_client(subscription_id: str) -> StorageManagementClient:
+    return StorageManagementClient(credential(), subscription_id)
+
+
+def _container_name(value: str) -> str:
+    value = value.strip()
+    if not _CONTAINER_NAME.fullmatch(value):
+        raise ValueError("Invalid Azure blob container name.")
+    return value
+
+
+def _scoped_accounts(runtime, client):
+    groups = runtime.principal.allowed_resource_groups
+    if "*" in groups:
+        yield from client.storage_accounts.list(**request_options())
+        return
+    for group in sorted(groups):
+        yield from client.storage_accounts.list_by_resource_group(group, **request_options())
+
+
+def _resolve_account(account_name: str) -> tuple[str, str]:
+    """Resolve a user-supplied account name through ARM, never URL interpolation."""
+
+    runtime, subscription_id = azure_runtime()
+    account_name = validate_storage_account(account_name)
+    client = _management_client(subscription_id)
+    for account in _scoped_accounts(runtime, client):
+        if account.name != account_name:
+            continue
+        resource_group = resource_group_from_id(account.id)
+        if not runtime.principal.allows_resource_group(resource_group):
+            raise PermissionError("Storage account is outside this tenant's allowed scope.")
+        endpoint = account.primary_endpoints.blob if account.primary_endpoints else None
+        parsed = urlsplit(endpoint or "")
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username:
+            raise ValueError("Azure returned an invalid storage endpoint.")
+        return endpoint, resource_group
+    raise ResourceNotFoundError(f"Storage account '{account_name}' was not found.")
 
 
 @tool
 def list_storage_accounts() -> str:
-    """List all Azure Storage Accounts in the subscription with their name, resource group, location, and kind."""
+    """List storage accounts in the tenant's allowed Azure scope."""
+
     try:
-        client = _get_storage_mgmt_client()
-        accounts = list(client.storage_accounts.list())
-
+        runtime, subscription_id = azure_runtime()
+        accounts = list(_scoped_accounts(runtime, _management_client(subscription_id)))
         if not accounts:
-            return "No storage accounts found in this subscription."
-
-        results = []
-        for acct in accounts:
-            rg = acct.id.split("/resourceGroups/")[1].split("/")[0]
-            kind = acct.kind if acct.kind else "unknown"
-            sku = acct.sku.name if acct.sku else "unknown"
-
-            results.append(
-                f"• **{acct.name}** | Resource Group: {rg} | "
-                f"Location: {acct.location} | Kind: {kind} | SKU: {sku}"
-            )
-
-        return f"Found {len(accounts)} storage account(s):\n" + "\n".join(results)
-
-    except HttpResponseError as e:
-        return f"Azure API error: {e.message}"
-    except Exception as e:
-        return f"Error listing storage accounts: {str(e)}"
+            return "No storage accounts found in this tenant's Azure scope."
+        rows = [
+            f"• **{account.name}** | Resource Group: {resource_group_from_id(account.id)} | "
+            f"Location: {account.location} | Kind: {account.kind or 'unknown'} | "
+            f"SKU: {account.sku.name if account.sku else 'unknown'}"
+            for account in accounts
+        ]
+        return f"Found {len(accounts)} storage account(s):\n" + "\n".join(rows)
+    except HttpResponseError as exc:
+        logger.warning("azure_storage_accounts_failed status=%s", exc.status_code)
+        return "Unable to list storage accounts because Azure rejected the request."
+    except (ValueError, PermissionError) as exc:
+        return f"Unable to list storage accounts: {exc}"
 
 
 @tool
 def list_containers(account_name: str) -> str:
-    """List all blob containers in a specific Azure Storage Account.
+    """List up to 100 containers in an allowed Azure Storage account."""
 
-    Args:
-        account_name: The name of the storage account.
-    """
     try:
-        credential = settings.get_azure_credential()
-
-        # Use the blob endpoint to list containers
-        account_url = f"https://{account_name}.blob.core.windows.net"
-        blob_client = BlobServiceClient(account_url, credential=credential)
-
-        containers = list(blob_client.list_containers())
-
+        account_name = validate_storage_account(account_name)
+        endpoint, _ = _resolve_account(account_name)
+        client = BlobServiceClient(endpoint, credential=credential())
+        containers = list(islice(client.list_containers(**request_options()), 101))
         if not containers:
             return f"No containers found in storage account '{account_name}'."
-
-        results = []
-        for container in containers:
-            access = container.get("public_access", "private") or "private"
-            last_modified = container.get("last_modified", "N/A")
-            results.append(
-                f"• **{container['name']}** | Access: {access} | Last Modified: {last_modified}"
-            )
-
-        return (
-            f"Found {len(containers)} container(s) in '{account_name}':\n"
-            + "\n".join(results)
-        )
-
+        truncated = len(containers) > 100
+        containers = containers[:100]
+        rows = [
+            f"• **{container['name']}** | Access: "
+            f"{container.get('public_access') or 'private'} | "
+            f"Last Modified: {container.get('last_modified', 'N/A')}"
+            for container in containers
+        ]
+        suffix = " (first 100; refine the request)" if truncated else ""
+        return f"Found {len(containers)} container(s){suffix}:\n" + "\n".join(rows)
     except ResourceNotFoundError:
-        return f"Storage account '{account_name}' not found."
-    except HttpResponseError as e:
-        if "AuthorizationFailure" in str(e) or "AuthorizationPermissionMismatch" in str(e):
-            return (
-                f"Access denied to storage account '{account_name}'. "
-                "You may need the 'Storage Blob Data Reader' role assigned to your account."
-            )
-        return f"Azure API error: {e.message}"
-    except Exception as e:
-        return f"Error listing containers in '{account_name}': {str(e)}"
+        return f"Storage account '{account_name}' not found in this tenant's scope."
+    except HttpResponseError as exc:
+        logger.warning("azure_containers_failed status=%s", exc.status_code)
+        return "Unable to list containers because Azure rejected the request."
+    except (ValueError, PermissionError) as exc:
+        return f"Unable to list containers: {exc}"
 
 
 @tool
 def list_blobs(account_name: str, container_name: str) -> str:
-    """List blobs in a specific container of an Azure Storage Account. Shows name and size.
+    """List up to 50 blobs in an allowed storage account and container."""
 
-    Args:
-        account_name: The name of the storage account.
-        container_name: The name of the blob container.
-    """
     try:
-        credential = settings.get_azure_credential()
-
-        account_url = f"https://{account_name}.blob.core.windows.net"
-        blob_client = BlobServiceClient(account_url, credential=credential)
-        container_client = blob_client.get_container_client(container_name)
-
-        blobs = list(container_client.list_blobs())
-
-        if not blobs:
-            return f"No blobs found in container '{container_name}' of account '{account_name}'."
-
-        results = []
-        total_size = 0
-        for blob in blobs[:50]:  # Limit to 50 to avoid flooding
-            size_kb = (blob.size or 0) / 1024
-            total_size += blob.size or 0
-            results.append(f"• {blob.name} ({size_kb:.1f} KB)")
-
-        total_size_mb = total_size / (1024 * 1024)
-        header = (
-            f"Found {len(blobs)} blob(s) in '{container_name}' "
-            f"(total: {total_size_mb:.2f} MB)"
+        account_name = validate_storage_account(account_name)
+        container_name = _container_name(container_name)
+        endpoint, _ = _resolve_account(account_name)
+        container = BlobServiceClient(endpoint, credential=credential()).get_container_client(
+            container_name
         )
-        if len(blobs) > 50:
-            header += f" — showing first 50 of {len(blobs)}"
-
-        return header + ":\n" + "\n".join(results)
-
+        blobs = list(islice(container.list_blobs(**request_options()), 51))
+        if not blobs:
+            return f"No blobs found in container '{container_name}'."
+        truncated = len(blobs) > 50
+        blobs = blobs[:50]
+        shown_size = sum(blob.size or 0 for blob in blobs)
+        rows = [f"• {blob.name} ({(blob.size or 0) / 1024:.1f} KB)" for blob in blobs]
+        suffix = "first 50" if truncated else f"{len(blobs)}"
+        return f"Showing {suffix} blob(s) ({shown_size / 1024 / 1024:.2f} MB shown):\n" + "\n".join(
+            rows
+        )
     except ResourceNotFoundError:
-        return f"Container '{container_name}' not found in storage account '{account_name}'."
-    except HttpResponseError as e:
-        if "AuthorizationFailure" in str(e) or "AuthorizationPermissionMismatch" in str(e):
-            return (
-                f"Access denied to container '{container_name}'. "
-                "You may need the 'Storage Blob Data Reader' role."
-            )
-        return f"Azure API error: {e.message}"
-    except Exception as e:
-        return f"Error listing blobs: {str(e)}"
+        return f"Storage account or container '{container_name}' was not found."
+    except HttpResponseError as exc:
+        logger.warning("azure_blobs_failed status=%s", exc.status_code)
+        return "Unable to list blobs because Azure rejected the request."
+    except (ValueError, PermissionError) as exc:
+        return f"Unable to list blobs: {exc}"

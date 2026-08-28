@@ -1,5 +1,12 @@
 import { useState, useEffect } from 'react'
-import { getSettings, updateSettings, getVoices, getTools } from '../api'
+import {
+  getSession,
+  getSettings,
+  updateSettings,
+  getTenant,
+  getVoices,
+  getTools,
+} from '../api'
 import { HiCheck, HiArrowPath } from 'react-icons/hi2'
 
 export default function SettingsPage() {
@@ -8,10 +15,16 @@ export default function SettingsPage() {
     default_region: '',
     default_resource_group: '',
     system_prompt: '',
-    enabled_tools: [],
+    disabled_tools: [],
   })
   const [voices, setVoices] = useState([])
   const [tools, setTools] = useState([])
+  const [tenant, setTenant] = useState({
+    name: '',
+    azure_subscription_id: '',
+    allowed_resource_groups: [],
+  })
+  const [role, setRole] = useState('viewer')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
@@ -24,14 +37,19 @@ export default function SettingsPage() {
   async function loadData() {
     setLoading(true)
     try {
-      const [settingsRes, voicesRes, toolsRes] = await Promise.all([
+      const [sessionRes, settingsRes, tenantRes, toolsRes] = await Promise.all([
+        getSession(),
         getSettings(),
-        getVoices(),
+        getTenant(),
         getTools(),
       ])
+      setRole(sessionRes.data.role)
       setSettings(settingsRes.data)
-      setVoices(voicesRes.data.voices || [])
+      setTenant(tenantRes.data)
       setTools(toolsRes.data.tools || [])
+      getVoices()
+        .then((response) => setVoices(response.data.voices || []))
+        .catch(() => setVoices([]))
     } catch (e) {
       setError(e.response?.data?.error || e.message)
     } finally {
@@ -58,13 +76,15 @@ export default function SettingsPage() {
     setSettings((prev) => ({ ...prev, [key]: value }))
   }
 
+  const canEditSettings = role === 'admin' || role === 'owner'
+
   function toggleTool(toolName) {
     setSettings((prev) => {
-      const enabled = prev.enabled_tools || []
-      if (enabled.includes(toolName)) {
-        return { ...prev, enabled_tools: enabled.filter((t) => t !== toolName) }
+      const disabled = prev.disabled_tools || []
+      if (disabled.includes(toolName)) {
+        return { ...prev, disabled_tools: disabled.filter((t) => t !== toolName) }
       } else {
-        return { ...prev, enabled_tools: [...enabled, toolName] }
+        return { ...prev, disabled_tools: [...disabled, toolName] }
       }
     })
   }
@@ -90,7 +110,7 @@ export default function SettingsPage() {
           <button
             className={`btn btn-sm ${saved ? 'btn-success' : 'btn-primary'}`}
             onClick={handleSave}
-            disabled={saving}
+            disabled={saving || !canEditSettings}
           >
             {saving ? (
               <span className="loading loading-spinner loading-xs" />
@@ -121,11 +141,15 @@ export default function SettingsPage() {
           <select
             className="select select-bordered w-full"
             value={settings.tts_voice}
+            disabled={!canEditSettings}
             onChange={(e) => handleChange('tts_voice', e.target.value)}
           >
+            {voices.length === 0 && settings.tts_voice && (
+              <option value={settings.tts_voice}>{settings.tts_voice}</option>
+            )}
             {voices.map((v) => (
-              <option key={v.ShortName || v} value={v.ShortName || v}>
-                {v.ShortName || v} — {v.Gender || ''}
+              <option key={v.name} value={v.name}>
+                {v.name} — {v.gender} ({v.locale})
               </option>
             ))}
           </select>
@@ -146,6 +170,7 @@ export default function SettingsPage() {
             className="input input-bordered w-full"
             placeholder="e.g. eastus, westeurope, centralindia"
             value={settings.default_region}
+            disabled={!canEditSettings}
             onChange={(e) => handleChange('default_region', e.target.value)}
           />
         </div>
@@ -162,6 +187,7 @@ export default function SettingsPage() {
             className="input input-bordered w-full"
             placeholder="e.g. my-resource-group"
             value={settings.default_resource_group}
+            disabled={!canEditSettings}
             onChange={(e) =>
               handleChange('default_resource_group', e.target.value)
             }
@@ -177,11 +203,12 @@ export default function SettingsPage() {
             className="textarea textarea-bordered w-full h-48 font-mono text-sm"
             placeholder="Custom system prompt for the agent…"
             value={settings.system_prompt}
+            disabled={!canEditSettings}
             onChange={(e) => handleChange('system_prompt', e.target.value)}
           />
           <label className="label">
             <span className="label-text-alt text-base-content/50">
-              Overrides the default system prompt. Leave empty to use the default.
+              Adds tenant-specific behavior. Security rules cannot be overridden.
             </span>
           </label>
         </div>
@@ -198,7 +225,8 @@ export default function SettingsPage() {
                 <input
                   type="checkbox"
                   className="checkbox checkbox-primary checkbox-sm mt-0.5"
-                  checked={(settings.enabled_tools || []).includes(tool.name)}
+                  checked={!(settings.disabled_tools || []).includes(tool.name)}
+                  disabled={!canEditSettings}
                   onChange={() => toggleTool(tool.name)}
                 />
                 <div className="min-w-0">
@@ -210,6 +238,26 @@ export default function SettingsPage() {
               </label>
             ))}
           </div>
+        </div>
+
+        {/* Tenant Azure scope */}
+        <div className="border-t border-base-300 pt-6 space-y-4">
+          <h3 className="font-medium">Tenant Azure Scope</h3>
+          <input
+            className="input input-bordered w-full"
+            value={tenant.azure_subscription_id || ''}
+            placeholder="Azure subscription UUID"
+            disabled
+          />
+          <textarea
+            className="textarea textarea-bordered w-full h-24 font-mono text-sm"
+            value={(tenant.allowed_resource_groups || []).join('\n')}
+            placeholder={'One allowed resource group per line\nUse * only intentionally'}
+            disabled
+          />
+          <p className="text-xs text-base-content/50">
+            Empty denies Azure access. Platform operations controls this scope.
+          </p>
         </div>
       </div>
     </div>

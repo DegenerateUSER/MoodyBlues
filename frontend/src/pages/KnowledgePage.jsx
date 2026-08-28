@@ -1,6 +1,11 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useDropzone } from 'react-dropzone'
-import { getKnowledge, uploadKnowledge, deleteKnowledge } from '../api'
+import {
+  getSession,
+  getKnowledge,
+  uploadKnowledge,
+  deleteKnowledge,
+} from '../api'
 import {
   HiOutlineDocumentText,
   HiOutlineTrash,
@@ -16,11 +21,14 @@ export default function KnowledgePage() {
   const [uploadProgress, setUploadProgress] = useState(0)
   const [error, setError] = useState(null)
   const [success, setSuccess] = useState(null)
+  const [canWrite, setCanWrite] = useState(false)
 
   const loadDocs = useCallback(async () => {
     setLoading(true)
+    setError(null)
     try {
-      const res = await getKnowledge()
+      const [res, session] = await Promise.all([getKnowledge(), getSession()])
+      setCanWrite(['operator', 'admin', 'owner'].includes(session.data.role))
       setDocs(res.data.documents || [])
       setStats({
         total_chunks: res.data.total_chunks || 0,
@@ -34,11 +42,17 @@ export default function KnowledgePage() {
   }, [])
 
   useEffect(() => {
+    // External API state is intentionally loaded once after mount.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     loadDocs()
   }, [loadDocs])
 
   const onDrop = useCallback(
-    async (acceptedFiles) => {
+    async (acceptedFiles, rejectedFiles) => {
+      if (rejectedFiles.length) {
+        setError('A file was rejected. Use PDF, TXT, or MD up to 10 MB.')
+        return
+      }
       if (acceptedFiles.length === 0) return
 
       setUploading(true)
@@ -49,9 +63,9 @@ export default function KnowledgePage() {
       try {
         for (const file of acceptedFiles) {
           await uploadKnowledge(file, (progressEvent) => {
-            const pct = Math.round(
-              (progressEvent.loaded * 100) / progressEvent.total,
-            )
+            const pct = progressEvent.total
+              ? Math.round((progressEvent.loaded * 100) / progressEvent.total)
+              : 0
             setUploadProgress(pct)
           })
         }
@@ -90,7 +104,9 @@ export default function KnowledgePage() {
       'text/plain': ['.txt'],
       'text/markdown': ['.md'],
     },
-    disabled: uploading,
+    disabled: uploading || !canWrite,
+    maxSize: 10 * 1024 * 1024,
+    maxFiles: 5,
   })
 
   return (
@@ -129,11 +145,13 @@ export default function KnowledgePage() {
             isDragActive
               ? 'border-primary bg-primary/5'
               : 'border-base-300 hover:border-primary/50'
-          } ${uploading ? 'opacity-50 cursor-not-allowed' : ''}`}
+          } ${uploading || !canWrite ? 'opacity-50 cursor-not-allowed' : ''}`}
         >
           <input {...getInputProps()} />
           <HiOutlineCloudArrowUp className="w-12 h-12 mx-auto mb-3 text-base-content/30" />
-          {uploading ? (
+          {!canWrite ? (
+            <p className="text-sm">Viewer access is read-only.</p>
+          ) : uploading ? (
             <div>
               <p className="font-medium">Uploading…</p>
               <progress
@@ -197,6 +215,7 @@ export default function KnowledgePage() {
                 <button
                   className="btn btn-ghost btn-sm text-error"
                   onClick={() => handleDelete(doc.doc_id, doc.filename)}
+                  disabled={!canWrite}
                   title="Delete document"
                 >
                   <HiOutlineTrash className="w-4 h-4" />

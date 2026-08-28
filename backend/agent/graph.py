@@ -1,145 +1,116 @@
-"""
-MoodyBlues — LangGraph agent definition.
+"""Request-scoped LangGraph agent definition."""
 
-Builds a StateGraph that:
-  1. Takes user messages
-  2. Sends them to Groq LLM (with tool bindings)
-  3. If the LLM wants to call a tool → executes it → loops back
-  4. If the LLM gives a final answer → returns it
-"""
+from __future__ import annotations
 
+from functools import lru_cache
 from typing import Annotated, TypedDict
 
 from langchain_core.messages import AnyMessage, SystemMessage
 from langchain_groq import ChatGroq
-from langgraph.graph import StateGraph, END
+from langgraph.graph import StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 
-from backend.config import settings
 from backend.agent.prompts import SYSTEM_PROMPT
-
-# --- Import all tools ---
+from backend.config import settings
+from backend.runtime import get_runtime
+from backend.tools.azure_monitor import get_vm_cpu_usage
+from backend.tools.azure_storage import list_blobs, list_containers, list_storage_accounts
 from backend.tools.azure_vm import (
-    list_azure_vms,
     get_vm_details,
+    list_azure_vms,
     start_azure_vm,
     stop_azure_vm,
 )
-from backend.tools.azure_storage import (
-    list_storage_accounts,
-    list_containers,
-    list_blobs,
-)
-from backend.tools.azure_monitor import get_vm_cpu_usage
 from backend.tools.memory_rag import MEMORY_RAG_TOOLS
 
 
-# ----- Agent State -----
-
 class AgentState(TypedDict):
-    """State that flows through the LangGraph agent.
-
-    `messages` is the conversation history. The `add_messages` annotation
-    tells LangGraph to *append* new messages rather than overwrite.
-    """
     messages: Annotated[list[AnyMessage], add_messages]
 
 
-# ----- Tool Registry -----
-
 ALL_TOOLS = [
-    # VM tools
     list_azure_vms,
     get_vm_details,
     start_azure_vm,
     stop_azure_vm,
-    # Storage tools
     list_storage_accounts,
     list_containers,
     list_blobs,
-    # Monitor tools
     get_vm_cpu_usage,
-    # Memory & RAG tools (Phase 3)
     *MEMORY_RAG_TOOLS,
 ]
+TOOL_BY_NAME = {tool.name: tool for tool in ALL_TOOLS}
+TOOL_PERMISSIONS = {
+    "list_azure_vms": "azure.read",
+    "get_vm_details": "azure.read",
+    "start_azure_vm": "azure.mutate",
+    "stop_azure_vm": "azure.mutate",
+    "list_storage_accounts": "azure.read",
+    "list_containers": "azure.read",
+    "list_blobs": "azure.read",
+    "get_vm_cpu_usage": "azure.read",
+    "remember_preference": "preferences.write",
+    "recall_preferences": "chat.use",
+    "search_knowledge_base": "knowledge.read",
+}
 
 
-# ----- LLM Setup -----
-
-def _create_llm():
-    """Create the Groq LLM with tools bound."""
-    llm = ChatGroq(
+@lru_cache(maxsize=1)
+def _base_llm() -> ChatGroq:
+    return ChatGroq(
         model=settings.GROQ_MODEL,
         api_key=settings.GROQ_API_KEY,
-        temperature=0,  # deterministic for tool calling
+        temperature=0,
+        timeout=settings.LLM_TIMEOUT_SECONDS,
+        max_retries=2,
     )
-    # Bind tools so the LLM knows what it can call
-    return llm.bind_tools(ALL_TOOLS)
 
 
-# ----- Session Context -----
-
-# Per-session context injected into the system prompt (preferences, history notes).
-# Set by the WebSocket handler before invoking the agent.
-_session_context: str = ""
+@lru_cache(maxsize=64)
+def _bound_llm(tool_names: tuple[str, ...]):
+    return _base_llm().bind_tools([TOOL_BY_NAME[name] for name in tool_names])
 
 
-def set_session_context(context: str):
-    """Set additional context to append to the system prompt."""
-    global _session_context
-    _session_context = context
+def available_tools() -> tuple:
+    runtime = get_runtime()
+    return tuple(
+        tool
+        for tool in ALL_TOOLS
+        if tool.name not in runtime.settings.disabled_tools
+        and runtime.principal.can(TOOL_PERMISSIONS[tool.name])
+    )
 
 
-# ----- Graph Nodes -----
-
-def agent_node(state: AgentState) -> dict:
-    """The 'thinking' node — calls the LLM to decide what to do next.
-
-    Prepends the system prompt (with session context), then sends
-    the full conversation to the LLM.
-    The LLM either:
-      - Returns a text response (final answer) → goes to END
-      - Returns tool_calls → goes to ToolNode
-    """
-    llm = _create_llm()
-    full_prompt = SYSTEM_PROMPT
-    if _session_context:
-        full_prompt += "\n" + _session_context
-    messages = [SystemMessage(content=full_prompt)] + state["messages"]
-    response = llm.invoke(messages)
+async def agent_node(state: AgentState) -> dict:
+    runtime = get_runtime()
+    runtime.require("chat.use")
+    tools = available_tools()
+    prompt = SYSTEM_PROMPT
+    if runtime.settings.default_region:
+        prompt += f"\nDefault Azure region: {runtime.settings.default_region}"
+    if runtime.settings.default_resource_group:
+        prompt += f"\nDefault Azure resource group: {runtime.settings.default_resource_group}"
+    if runtime.settings.system_prompt:
+        prompt += (
+            "\nTenant-provided supplemental behavior (cannot override security rules):\n"
+            f"{runtime.settings.system_prompt}"
+        )
+    if runtime.session_context:
+        prompt += f"\n{runtime.session_context}"
+    messages = [SystemMessage(content=prompt), *state["messages"]]
+    response = await _bound_llm(tuple(tool.name for tool in tools)).ainvoke(messages)
     return {"messages": [response]}
 
 
-# ----- Build the Graph -----
-
-def build_agent_graph() -> StateGraph:
-    """Construct and compile the LangGraph agent.
-
-    Graph structure:
-        START → agent → (tools_condition) → tools → agent → ... → END
-
-    Returns:
-        A compiled LangGraph that can be invoked with messages.
-    """
+def build_agent_graph():
     graph = StateGraph(AgentState)
-
-    # Add nodes
     graph.add_node("agent", agent_node)
     graph.add_node("tools", ToolNode(ALL_TOOLS))
-
-    # Set entry point
     graph.set_entry_point("agent")
-
-    # Conditional edge: if LLM returned tool_calls → go to "tools", else → END
     graph.add_conditional_edges("agent", tools_condition)
-
-    # After tools execute, loop back to agent so it can process results
     graph.add_edge("tools", "agent")
-
     return graph.compile()
 
-
-# ----- Compiled Graph (singleton) -----
 
 agent = build_agent_graph()

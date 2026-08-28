@@ -1,76 +1,164 @@
-"""
-MoodyBlues configuration — loads environment variables from .env file.
-"""
+"""Environment-backed application configuration."""
+
+from __future__ import annotations
 
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
+
 from dotenv import load_dotenv
 
-# Load .env file from project root (two levels up from this file)
-_env_path = Path(__file__).resolve().parent.parent / ".env"
-load_dotenv(_env_path)
+ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env")
 
 
+def _bool(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    return default if value is None else value.lower() in {"1", "true", "yes", "on"}
+
+
+def _csv(name: str, default: str = "") -> tuple[str, ...]:
+    return tuple(value.strip() for value in os.getenv(name, default).split(",") if value.strip())
+
+
+@dataclass(frozen=True, slots=True)
 class Settings:
-    """Application settings loaded from environment variables."""
+    """Validated settings. Production defaults fail closed."""
 
-    # --- Deepgram (STT) ---
-    DEEPGRAM_API_KEY: str = os.getenv("DEEPGRAM_API_KEY", "")
+    ENVIRONMENT: str = field(default_factory=lambda: os.getenv("ENVIRONMENT", "development"))
+    APP_VERSION: str = field(default_factory=lambda: os.getenv("APP_VERSION", "1.0.0"))
+    BUILD_SHA: str = field(default_factory=lambda: os.getenv("BUILD_SHA", "dev"))
+    LOG_LEVEL: str = field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO"))
 
-    # --- Groq (LLM) ---
-    GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
-    GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    HOST: str = field(default_factory=lambda: os.getenv("HOST", "127.0.0.1"))
+    PORT: int = field(default_factory=lambda: int(os.getenv("PORT", "8000")))
+    ALLOWED_ORIGINS: tuple[str, ...] = field(
+        default_factory=lambda: _csv(
+            "ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
+        )
+    )
+    ALLOWED_HOSTS: tuple[str, ...] = field(
+        default_factory=lambda: _csv("ALLOWED_HOSTS", "localhost,127.0.0.1,testserver")
+    )
 
-    # --- Azure ---
-    AZURE_SUBSCRIPTION_ID: str = os.getenv("AZURE_SUBSCRIPTION_ID", "")
-    # Use AzureCliCredential (run `az login` first)
-    # DefaultAzureCredential has a known issue with empty CLI output on macOS
-    AZURE_AUTH_METHOD: str = "cli"  # "cli" or "default"
+    SUPABASE_URL: str = field(default_factory=lambda: os.getenv("SUPABASE_URL", "").rstrip("/"))
+    SUPABASE_SERVICE_ROLE_KEY: str = field(
+        default_factory=lambda: os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    )
+    OIDC_ISSUER: str = field(default_factory=lambda: os.getenv("OIDC_ISSUER", ""))
+    OIDC_AUDIENCE: str = field(default_factory=lambda: os.getenv("OIDC_AUDIENCE", "authenticated"))
+    OIDC_JWKS_URL: str = field(default_factory=lambda: os.getenv("OIDC_JWKS_URL", ""))
+    OIDC_ALGORITHMS: tuple[str, ...] = field(
+        default_factory=lambda: _csv("OIDC_ALGORITHMS", "RS256,ES256")
+    )
 
-    # --- Supabase (Memory — needed from Phase 3) ---
-    SUPABASE_URL: str = os.getenv("SUPABASE_URL", "")
-    SUPABASE_KEY: str = os.getenv("SUPABASE_KEY", "")
+    REDIS_URL: str = field(default_factory=lambda: os.getenv("REDIS_URL", ""))
+    RATE_LIMIT_FAIL_CLOSED: bool = field(
+        default_factory=lambda: _bool("RATE_LIMIT_FAIL_CLOSED", True)
+    )
 
-    # --- TTS ---
-    TTS_VOICE: str = "en-US-AriaNeural"  # edge-tts voice
+    DEEPGRAM_API_KEY: str = field(default_factory=lambda: os.getenv("DEEPGRAM_API_KEY", ""))
+    DEEPGRAM_MODEL: str = field(default_factory=lambda: os.getenv("DEEPGRAM_MODEL", "nova-2"))
+    DEEPGRAM_LANGUAGE: str = field(default_factory=lambda: os.getenv("DEEPGRAM_LANGUAGE", "en"))
+    GROQ_API_KEY: str = field(default_factory=lambda: os.getenv("GROQ_API_KEY", ""))
+    GROQ_MODEL: str = field(
+        default_factory=lambda: os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    )
+    LLM_TIMEOUT_SECONDS: float = field(
+        default_factory=lambda: float(os.getenv("LLM_TIMEOUT_SECONDS", "45"))
+    )
+    TURN_TIMEOUT_SECONDS: float = field(
+        default_factory=lambda: float(os.getenv("TURN_TIMEOUT_SECONDS", "120"))
+    )
+    TTS_VOICE: str = field(default_factory=lambda: os.getenv("TTS_VOICE", "en-US-AriaNeural"))
 
-    # --- Deepgram STT ---
-    DEEPGRAM_MODEL: str = "nova-2"
-    DEEPGRAM_LANGUAGE: str = "en"
+    AZURE_AUTH_METHOD: str = field(
+        default_factory=lambda: os.getenv(
+            "AZURE_AUTH_METHOD",
+            "default" if os.getenv("ENVIRONMENT") == "production" else "cli",
+        )
+    )
+    AZURE_OPERATION_TIMEOUT_SECONDS: int = field(
+        default_factory=lambda: int(os.getenv("AZURE_OPERATION_TIMEOUT_SECONDS", "120"))
+    )
 
-    # --- Server ---
-    HOST: str = "0.0.0.0"
-    PORT: int = 8000
+    MAX_TEXT_CHARS: int = field(default_factory=lambda: int(os.getenv("MAX_TEXT_CHARS", "8000")))
+    MAX_AUDIO_BYTES: int = field(
+        default_factory=lambda: int(os.getenv("MAX_AUDIO_BYTES", "960000"))
+    )
+    MAX_AUDIO_FRAME_BYTES: int = field(
+        default_factory=lambda: int(os.getenv("MAX_AUDIO_FRAME_BYTES", "65536"))
+    )
+    MAX_UPLOAD_BYTES: int = field(
+        default_factory=lambda: int(os.getenv("MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))
+    )
+    MAX_PDF_PAGES: int = field(default_factory=lambda: int(os.getenv("MAX_PDF_PAGES", "200")))
+    MAX_DOCUMENT_CHARS: int = field(
+        default_factory=lambda: int(os.getenv("MAX_DOCUMENT_CHARS", "2000000"))
+    )
+    MAX_KNOWLEDGE_DOCUMENTS: int = field(
+        default_factory=lambda: int(os.getenv("MAX_KNOWLEDGE_DOCUMENTS", "100"))
+    )
+    EMBEDDING_CACHE_DIR: Path = field(
+        default_factory=lambda: Path(
+            os.getenv("EMBEDDING_CACHE_DIR", str(ROOT_DIR / ".cache" / "fastembed"))
+        )
+    )
+    MAX_HISTORY_MESSAGES: int = field(
+        default_factory=lambda: int(os.getenv("MAX_HISTORY_MESSAGES", "100"))
+    )
+    MAX_HISTORY_CHARS: int = field(
+        default_factory=lambda: int(os.getenv("MAX_HISTORY_CHARS", "64000"))
+    )
+    APPROVAL_TTL_SECONDS: int = field(
+        default_factory=lambda: int(os.getenv("APPROVAL_TTL_SECONDS", "120"))
+    )
+
+    ROOT_DIR: Path = ROOT_DIR
+    STATIC_DIR: Path = ROOT_DIR / "static"
+    FRONTEND_DIST_DIR: Path = ROOT_DIR / "frontend" / "dist"
+
+    @property
+    def jwks_url(self) -> str:
+        return self.OIDC_JWKS_URL or (
+            f"{self.SUPABASE_URL}/auth/v1/.well-known/jwks.json" if self.SUPABASE_URL else ""
+        )
+
+    @property
+    def issuer(self) -> str:
+        return self.OIDC_ISSUER or (f"{self.SUPABASE_URL}/auth/v1" if self.SUPABASE_URL else "")
+
+    def validation_errors(self) -> list[str]:
+        required = {
+            "SUPABASE_URL": self.SUPABASE_URL,
+            "SUPABASE_SERVICE_ROLE_KEY": self.SUPABASE_SERVICE_ROLE_KEY,
+            "OIDC_ISSUER": self.issuer,
+            "OIDC_JWKS_URL": self.jwks_url,
+            "DEEPGRAM_API_KEY": self.DEEPGRAM_API_KEY,
+            "GROQ_API_KEY": self.GROQ_API_KEY,
+        }
+        errors = [f"{name} is not set" for name, value in required.items() if not value]
+        if self.ENVIRONMENT == "production":
+            if not self.REDIS_URL:
+                errors.append("REDIS_URL is required in production")
+            if not self.ALLOWED_ORIGINS:
+                errors.append("ALLOWED_ORIGINS must not be empty")
+            if "*" in self.ALLOWED_ORIGINS or "*" in self.ALLOWED_HOSTS:
+                errors.append("wildcard origins/hosts are forbidden in production")
+            if self.AZURE_AUTH_METHOD == "cli":
+                errors.append("AZURE_AUTH_METHOD=cli is forbidden in production")
+        if self.AZURE_AUTH_METHOD not in {"cli", "default"}:
+            errors.append("AZURE_AUTH_METHOD must be 'cli' or 'default'")
+        return errors
 
     def get_azure_credential(self):
-        """Get the appropriate Azure credential based on config."""
         if self.AZURE_AUTH_METHOD == "cli":
             from azure.identity import AzureCliCredential
+
             return AzureCliCredential()
-        else:
-            from azure.identity import DefaultAzureCredential
-            return DefaultAzureCredential()
+        from azure.identity import DefaultAzureCredential
 
-    def validate_phase0(self) -> list[str]:
-        """Check that required keys for Phase 0-1 are present."""
-        errors = []
-        if not self.DEEPGRAM_API_KEY:
-            errors.append("DEEPGRAM_API_KEY is not set")
-        if not self.GROQ_API_KEY:
-            errors.append("GROQ_API_KEY is not set")
-        if not self.AZURE_SUBSCRIPTION_ID:
-            errors.append("AZURE_SUBSCRIPTION_ID is not set")
-        return errors
-
-    def validate_phase3(self) -> list[str]:
-        """Check that Supabase keys are present (needed from Phase 3)."""
-        errors = self.validate_phase0()
-        if not self.SUPABASE_URL:
-            errors.append("SUPABASE_URL is not set")
-        if not self.SUPABASE_KEY:
-            errors.append("SUPABASE_KEY is not set")
-        return errors
+        return DefaultAzureCredential()
 
 
-# Singleton instance
 settings = Settings()

@@ -5,6 +5,7 @@ import {
   HiOutlineBookOpen,
   HiOutlineClipboardDocumentList,
 } from 'react-icons/hi2'
+import { useAuth } from '../auth'
 
 const navItems = [
   { to: '/', icon: HiOutlineChatBubbleLeftRight, label: 'Chat' },
@@ -14,6 +15,8 @@ const navItems = [
 ]
 
 export default function Layout() {
+  const { signOut } = useAuth()
+
   return (
     <div className="flex h-screen bg-base-100">
       {/* Sidebar */}
@@ -49,9 +52,12 @@ export default function Layout() {
         </nav>
 
         {/* Footer */}
-        <div className="p-3 border-t border-base-300">
+        <div className="p-3 border-t border-base-300 space-y-2">
+          <button className="btn btn-ghost btn-xs w-full" onClick={signOut}>
+            Sign out
+          </button>
           <div className="text-xs text-base-content/40 text-center">
-            Phase 4 • v0.4.0
+            v1.0.0
           </div>
         </div>
       </aside>

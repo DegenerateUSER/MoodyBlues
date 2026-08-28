@@ -1,0 +1,78 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        with:
+          version: "0.12.7"
+          enable-cache: true
+      - run: uv sync --frozen --all-groups
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run pytest --cov=backend --cov-branch --cov-report=term-missing
+      - run: uv run pip-audit --disable-pip --requirement requirements.lock
+
+  frontend:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm audit --audit-level=high
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+        env:
+          VITE_SUPABASE_URL: https://example.supabase.co
+          VITE_SUPABASE_PUBLISHABLE_KEY: test-publishable-key
+
+  image:
+    runs-on: ubuntu-24.04
+    needs: [backend, frontend]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
+      - run: >-
+          docker buildx build
+          --build-arg VITE_SUPABASE_URL=https://example.supabase.co
+          --build-arg VITE_SUPABASE_PUBLISHABLE_KEY=test-publishable-key
+          --tag moodyblues:${GITHUB_SHA}
+          --load
+          .
+      - name: Smoke test final image
+        run: |
+          set -euo pipefail
+          trap 'docker logs moodyblues-smoke || true; docker rm -f moodyblues-smoke || true' EXIT
+          docker run --detach --name moodyblues-smoke \
+            --read-only --tmpfs /tmp:size=128m,noexec,nosuid \
+            --publish 127.0.0.1:18000:8000 \
+            --env ENVIRONMENT=development \
+            --env HOST=0.0.0.0 \
+            moodyblues:${GITHUB_SHA}
+          for attempt in {1..30}; do
+            curl --fail --silent http://127.0.0.1:18000/livez && exit 0
+            sleep 1
+          done
+          exit 1

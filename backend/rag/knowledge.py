@@ -1,325 +1,239 @@
-"""
-MoodyBlues — RAG knowledge base backed by ChromaDB.
+"""Tenant-isolated RAG storage backed by Supabase pgvector."""
 
-Supports uploading PDF, TXT, and MD documents. Documents are split into
-chunks, embedded using the default all-MiniLM-L6-v2 model (local, no API key),
-and stored in a persistent ChromaDB collection.
-"""
+from __future__ import annotations
 
+import asyncio
 import logging
-import os
-import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Any
+from uuid import UUID, uuid4
 
-import chromadb
+from fastembed import TextEmbedding
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pypdf import PdfReader
+
+from backend.config import Settings
+from backend.db import Database
 
 logger = logging.getLogger(__name__)
 
-# Persistent storage directory for ChromaDB
-CHROMA_DIR = Path(__file__).resolve().parent.parent.parent / "chroma_db"
-
-# Text splitter config
-CHUNK_SIZE = 1000
-CHUNK_OVERLAP = 200
-
-# Supported file extensions
 SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md"}
+CHUNK_SIZE = 1_000
+CHUNK_OVERLAP = 200
+MAX_CHUNKS = 2_500
 
 
 class KnowledgeBase:
-    """ChromaDB-backed knowledge base for RAG.
-
-    Usage:
-        kb = KnowledgeBase()
-        doc_id = kb.upload_document("/path/to/file.pdf", {"source": "azure-docs"})
-        results = kb.search("how to resize a VM", k=3)
-        docs = kb.list_documents()
-        kb.delete_document(doc_id)
-    """
-
-    def __init__(self, persist_dir: str | Path | None = None):
-        self._persist_dir = str(persist_dir or CHROMA_DIR)
-        os.makedirs(self._persist_dir, exist_ok=True)
-
-        self._client = chromadb.PersistentClient(path=self._persist_dir)
-        self._collection = self._client.get_or_create_collection(
-            name="moodyblues_knowledge",
-            metadata={"hnsw:space": "cosine"},
-        )
-
+    def __init__(
+        self,
+        database: Database,
+        config: Settings,
+        embedder: Any | None = None,
+    ):
+        self._db = database
+        self._config = config
+        self._embedder = embedder
+        self._embed_lock = asyncio.Lock()
+        self._index_lock = asyncio.Semaphore(2)
         self._splitter = RecursiveCharacterTextSplitter(
             chunk_size=CHUNK_SIZE,
             chunk_overlap=CHUNK_OVERLAP,
             separators=["\n\n", "\n", ". ", " ", ""],
         )
 
-        logger.info(
-            f"KnowledgeBase initialized at {self._persist_dir} "
-            f"({self._collection.count()} chunks indexed)"
-        )
+    async def _embedding_model(self):
+        if self._embedder is None:
+            async with self._embed_lock:
+                if self._embedder is None:
+                    self._embedder = await asyncio.to_thread(
+                        TextEmbedding,
+                        model_name="sentence-transformers/all-MiniLM-L6-v2",
+                        cache_dir=str(self._config.EMBEDDING_CACHE_DIR),
+                    )
+        return self._embedder
 
-    # ──────────────────── Upload ────────────────────
+    async def _embed(self, texts: list[str]) -> list[list[float]]:
+        model = await self._embedding_model()
+        return await asyncio.to_thread(lambda: [vector.tolist() for vector in model.embed(texts)])
 
-    def upload_document(
+    async def upload_document(
         self,
-        file_path: str,
-        metadata: dict | None = None,
-    ) -> str:
-        """Upload and index a document.
-
-        Args:
-            file_path: Path to a PDF, TXT, or MD file.
-            metadata: Optional metadata to attach to the document.
-
-        Returns:
-            Document ID (UUID) that can be used to delete it later.
-        """
-        path = Path(file_path)
-        ext = path.suffix.lower()
-
-        if ext not in SUPPORTED_EXTENSIONS:
-            raise ValueError(
-                f"Unsupported file type: {ext}. "
-                f"Supported: {', '.join(SUPPORTED_EXTENSIONS)}"
-            )
-
-        # Read document text
-        text = self._read_file(path, ext)
-        if not text.strip():
-            raise ValueError(f"Document is empty: {file_path}")
-
-        # Generate a unique document ID
-        doc_id = str(uuid.uuid4())
-
-        # Split into chunks
-        chunks = self._splitter.split_text(text)
-        logger.info(f"Document '{path.name}' → {len(chunks)} chunks")
-
-        if not chunks:
-            raise ValueError("Document produced no text chunks after splitting")
-
-        # Prepare metadata for each chunk
-        base_metadata = {
-            "doc_id": doc_id,
-            "filename": path.name,
-            "file_type": ext,
-            "total_chunks": len(chunks),
-        }
-        if metadata:
-            base_metadata.update(metadata)
-
-        # Generate unique IDs for each chunk
-        chunk_ids = [f"{doc_id}__chunk_{i}" for i in range(len(chunks))]
-
-        # Build per-chunk metadata (ChromaDB needs metadata per chunk)
-        chunk_metadatas = []
-        for i in range(len(chunks)):
-            m = {**base_metadata, "chunk_index": i}
-            chunk_metadatas.append(m)
-
-        # Add to ChromaDB (embeddings are computed automatically)
-        self._collection.add(
-            ids=chunk_ids,
-            documents=chunks,
-            metadatas=chunk_metadatas,
-        )
-
-        logger.info(
-            f"Indexed document '{path.name}' as {doc_id} "
-            f"({len(chunks)} chunks, {len(text)} chars)"
-        )
-
-        return doc_id
-
-    def upload_text(
-        self,
-        text: str,
+        tenant_id: UUID,
+        file_path: Path,
         filename: str,
-        metadata: dict | None = None,
-    ) -> str:
-        """Upload raw text content (useful for API uploads).
-
-        Args:
-            text: The document text content.
-            filename: Display name for the document.
-            metadata: Optional extra metadata.
-
-        Returns:
-            Document ID.
-        """
+    ) -> UUID:
+        extension = file_path.suffix.lower()
+        if extension not in SUPPORTED_EXTENSIONS:
+            raise ValueError("Unsupported document type.")
+        text = await asyncio.to_thread(self._read_file, file_path, extension)
         if not text.strip():
-            raise ValueError("Document text is empty")
+            raise ValueError("Document contains no extractable text.")
+        if len(text) > self._config.MAX_DOCUMENT_CHARS:
+            raise ValueError("Document text exceeds the configured limit.")
 
-        doc_id = str(uuid.uuid4())
         chunks = self._splitter.split_text(text)
-
-        if not chunks:
-            raise ValueError("Document produced no text chunks after splitting")
-
-        ext = Path(filename).suffix.lower() or ".txt"
-
-        base_metadata = {
-            "doc_id": doc_id,
-            "filename": filename,
-            "file_type": ext,
-            "total_chunks": len(chunks),
-        }
-        if metadata:
-            base_metadata.update(metadata)
-
-        chunk_ids = [f"{doc_id}__chunk_{i}" for i in range(len(chunks))]
-        chunk_metadatas = [{**base_metadata, "chunk_index": i} for i in range(len(chunks))]
-
-        self._collection.add(
-            ids=chunk_ids,
-            documents=chunks,
-            metadatas=chunk_metadatas,
-        )
-
-        logger.info(f"Indexed text '{filename}' as {doc_id} ({len(chunks)} chunks)")
-        return doc_id
-
-    # ──────────────────── Search ────────────────────
-
-    def search(self, query: str, k: int = 3) -> list[dict]:
-        """Search the knowledge base for relevant chunks.
-
-        Args:
-            query: Natural language search query.
-            k: Number of results to return.
-
-        Returns:
-            List of dicts with keys: text, filename, doc_id, score, chunk_index.
-        """
-        if self._collection.count() == 0:
-            return []
-
-        results = self._collection.query(
-            query_texts=[query],
-            n_results=min(k, self._collection.count()),
-            include=["documents", "metadatas", "distances"],
-        )
-
-        output = []
-        if results["documents"] and results["documents"][0]:
-            for i, doc in enumerate(results["documents"][0]):
-                meta = results["metadatas"][0][i] if results["metadatas"] else {}
-                distance = results["distances"][0][i] if results["distances"] else 0.0
-
-                output.append({
-                    "text": doc,
-                    "filename": meta.get("filename", "unknown"),
-                    "doc_id": meta.get("doc_id", ""),
-                    "chunk_index": meta.get("chunk_index", 0),
-                    "score": round(1.0 - distance, 4),  # cosine similarity
-                })
-
-        return output
-
-    # ──────────────────── Management ────────────────────
-
-    def list_documents(self) -> list[dict]:
-        """List all indexed documents (deduplicated by doc_id).
-
-        Returns:
-            List of dicts with keys: doc_id, filename, file_type, total_chunks.
-        """
-        if self._collection.count() == 0:
-            return []
-
-        # Get all metadata
-        all_data = self._collection.get(include=["metadatas"])
-
-        # Deduplicate by doc_id
-        seen: dict[str, dict] = {}
-        for meta in all_data["metadatas"]:
-            doc_id = meta.get("doc_id", "")
-            if doc_id and doc_id not in seen:
-                seen[doc_id] = {
-                    "doc_id": doc_id,
-                    "filename": meta.get("filename", "unknown"),
-                    "file_type": meta.get("file_type", ""),
-                    "total_chunks": meta.get("total_chunks", 0),
-                }
-
-        return list(seen.values())
-
-    def delete_document(self, doc_id: str) -> bool:
-        """Delete all chunks belonging to a document.
-
-        Args:
-            doc_id: The document ID returned by upload_document().
-
-        Returns:
-            True if chunks were deleted, False if doc_id not found.
-        """
-        # Find all chunk IDs for this doc
-        results = self._collection.get(
-            where={"doc_id": doc_id},
-            include=[],
-        )
-
-        if not results["ids"]:
-            return False
-
-        self._collection.delete(ids=results["ids"])
-        logger.info(f"Deleted document {doc_id} ({len(results['ids'])} chunks)")
-        return True
-
-    def get_stats(self) -> dict:
-        """Get knowledge base statistics."""
-        docs = self.list_documents()
-        return {
-            "total_chunks": self._collection.count(),
-            "total_documents": len(docs),
-            "documents": docs,
-        }
-
-    # ──────────────────── File Reading ────────────────────
-
-    def _read_file(self, path: Path, ext: str) -> str:
-        """Read text content from a file based on its extension."""
-        if ext == ".pdf":
-            return self._read_pdf(path)
-        else:
-            # .txt and .md
-            return path.read_text(encoding="utf-8")
-
-    def _read_pdf(self, path: Path) -> str:
-        """Extract text from a PDF file using PyPDF2."""
-        try:
-            from PyPDF2 import PdfReader
-
-            reader = PdfReader(str(path))
-            pages = []
-            for i, page in enumerate(reader.pages):
-                text = page.extract_text()
-                if text:
-                    pages.append(text)
-
-            full_text = "\n\n".join(pages)
-            logger.info(f"Extracted {len(pages)} pages from PDF '{path.name}'")
-            return full_text
-
-        except ImportError:
-            raise RuntimeError(
-                "PyPDF2 is required for PDF support. "
-                "Install it with: pip install PyPDF2"
+        if not chunks or len(chunks) > MAX_CHUNKS:
+            raise ValueError("Document produces an unsupported number of chunks.")
+        document_id = uuid4()
+        client = self._db.client
+        if not client:
+            raise RuntimeError("database unavailable")
+        async with self._index_lock:
+            reservation = await self._db.run(
+                lambda: client.rpc(
+                    "reserve_knowledge_document",
+                    {
+                        "document_id": str(document_id),
+                        "document_tenant_id": str(tenant_id),
+                        "document_filename": filename,
+                        "document_file_type": extension,
+                        "document_chunk_count": len(chunks),
+                        "maximum_documents": self._config.MAX_KNOWLEDGE_DOCUMENTS,
+                    },
+                ).execute()
             )
-        except Exception as e:
-            raise RuntimeError(f"Failed to read PDF '{path.name}': {e}")
+            if reservation.data is not True:
+                raise ValueError("Tenant knowledge document quota reached.")
+            try:
+                embeddings = await self._embed(chunks)
+                rows = [
+                    {
+                        "tenant_id": str(tenant_id),
+                        "document_id": str(document_id),
+                        "chunk_index": index,
+                        "content": chunk,
+                        "embedding": embedding,
+                    }
+                    for index, (chunk, embedding) in enumerate(zip(chunks, embeddings, strict=True))
+                ]
+                for offset in range(0, len(rows), 100):
+                    batch = rows[offset : offset + 100]
+                    await self._db.run(
+                        lambda batch=batch: client.table("knowledge_chunks").insert(batch).execute()
+                    )
+                await self._db.run(
+                    lambda: (
+                        client.table("knowledge_documents")
+                        .update({"status": "ready"})
+                        .eq("tenant_id", str(tenant_id))
+                        .eq("id", str(document_id))
+                        .execute()
+                    )
+                )
+            except asyncio.CancelledError:
+                await asyncio.shield(self._delete_partial(tenant_id, document_id))
+                raise
+            except Exception:
+                await self._delete_partial(tenant_id, document_id)
+                raise
+        return document_id
 
+    async def _delete_partial(self, tenant_id: UUID, document_id: UUID) -> None:
+        client = self._db.client
+        if client:
+            await self._db.run(
+                lambda: (
+                    client.table("knowledge_documents")
+                    .delete()
+                    .eq("tenant_id", str(tenant_id))
+                    .eq("id", str(document_id))
+                    .execute()
+                )
+            )
 
-# ──────────────────── Singleton ────────────────────
+    async def search(self, tenant_id: UUID, query: str, limit: int = 3) -> list[dict]:
+        if not query:
+            return []
+        client = self._db.client
+        if not client:
+            raise RuntimeError("database unavailable")
+        embedding = (await self._embed([query]))[0]
+        result = await self._db.run(
+            lambda: client.rpc(
+                "match_knowledge",
+                {
+                    "query_embedding": embedding,
+                    "match_tenant_id": str(tenant_id),
+                    "match_count": min(max(limit, 1), 10),
+                    "minimum_similarity": 0.2,
+                },
+            ).execute()
+        )
+        return [
+            {
+                "text": row["content"],
+                "filename": row["filename"],
+                "document_id": row["document_id"],
+                "chunk_index": row["chunk_index"],
+                "score": float(row["similarity"]),
+            }
+            for row in result.data
+        ]
 
-_kb: KnowledgeBase | None = None
+    async def list_documents(self, tenant_id: UUID) -> list[dict]:
+        client = self._db.client
+        if not client:
+            raise RuntimeError("database unavailable")
+        result = await self._db.run(
+            lambda: (
+                client.table("knowledge_documents")
+                .select("id,filename,file_type,chunk_count,created_at")
+                .eq("tenant_id", str(tenant_id))
+                .eq("status", "ready")
+                .order("created_at", desc=True)
+                .execute()
+            )
+        )
+        return [
+            {
+                "doc_id": row["id"],
+                "filename": row["filename"],
+                "file_type": row["file_type"],
+                "total_chunks": row["chunk_count"],
+                "created_at": row["created_at"],
+            }
+            for row in result.data
+        ]
 
+    async def delete_document(self, tenant_id: UUID, document_id: UUID) -> bool:
+        client = self._db.client
+        if not client:
+            raise RuntimeError("database unavailable")
+        result = await self._db.run(
+            lambda: (
+                client.table("knowledge_documents")
+                .delete()
+                .eq("tenant_id", str(tenant_id))
+                .eq("id", str(document_id))
+                .execute()
+            )
+        )
+        return bool(result.data)
 
-def get_knowledge_base() -> KnowledgeBase:
-    """Get or create the singleton KnowledgeBase instance."""
-    global _kb
-    if _kb is None:
-        _kb = KnowledgeBase()
-    return _kb
+    async def get_stats(self, tenant_id: UUID) -> dict:
+        documents = await self.list_documents(tenant_id)
+        return {
+            "total_documents": len(documents),
+            "total_chunks": sum(document["total_chunks"] for document in documents),
+            "documents": documents,
+        }
+
+    def _read_file(self, path: Path, extension: str) -> str:
+        if extension != ".pdf":
+            text = path.read_text(encoding="utf-8")
+            if "\x00" in text:
+                raise ValueError("Text documents may not contain NUL bytes.")
+            return text
+
+        reader = PdfReader(path, strict=True)
+        if len(reader.pages) > self._config.MAX_PDF_PAGES:
+            raise ValueError("PDF exceeds the configured page limit.")
+        output: list[str] = []
+        total = 0
+        for page in reader.pages:
+            text = page.extract_text() or ""
+            total += len(text)
+            if total > self._config.MAX_DOCUMENT_CHARS:
+                raise ValueError("PDF text exceeds the configured limit.")
+            output.append(text)
+        return "\n\n".join(output)

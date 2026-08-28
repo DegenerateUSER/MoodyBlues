@@ -12,6 +12,7 @@ export default function LogsPage() {
   const [logs, setLogs] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const [searchInput, setSearchInput] = useState('')
   const [search, setSearch] = useState('')
   const [expandedId, setExpandedId] = useState(null)
   const [page, setPage] = useState(1)
@@ -37,41 +38,43 @@ export default function LogsPage() {
   }, [page, search])
 
   useEffect(() => {
+    // External API state is intentionally synchronized after filter changes.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     loadLogs()
   }, [loadLogs])
 
   const handleSearch = (e) => {
     e.preventDefault()
     setPage(1)
-    loadLogs()
+    setSearch(searchInput.trim())
   }
 
-  // Group logs into conversation pairs (user → assistant)
-  const groupedLogs = []
-  for (let i = 0; i < logs.length; i++) {
-    const entry = logs[i]
-    if (entry.role === 'user') {
-      const next = logs[i + 1]
-      groupedLogs.push({
-        id: entry.id,
-        userMessage: entry.content,
-        assistantMessage:
-          next?.role === 'assistant' ? next.content : null,
-        toolName: next?.tool_name || null,
-        timestamp: entry.created_at,
-      })
-      if (next?.role === 'assistant') i++ // skip the assistant entry
-    } else if (entry.role === 'assistant' && groupedLogs.length === 0) {
-      // Orphan assistant message
-      groupedLogs.push({
-        id: entry.id,
-        userMessage: null,
-        assistantMessage: entry.content,
-        toolName: entry.tool_name,
-        timestamp: entry.created_at,
-      })
-    }
-  }
+  const groupedLogs = Array.from(
+    logs
+      .reduce((turns, entry) => {
+        const key = entry.turn_id || entry.id
+        if (!turns.has(key)) {
+          turns.set(key, {
+            id: key,
+            userMessage: null,
+            assistantMessage: null,
+            tools: [],
+            systems: [],
+            timestamp: entry.created_at,
+          })
+        }
+        const turn = turns.get(key)
+        if (entry.role === 'user') turn.userMessage = entry.content
+        else if (entry.role === 'assistant') turn.assistantMessage = entry.content
+        else if (entry.role === 'tool') {
+          turn.tools.push({ name: entry.tool_name, content: entry.content })
+        } else if (entry.role === 'system') {
+          turn.systems.push(entry.content)
+        }
+        return turns
+      }, new Map())
+      .values(),
+  )
 
   return (
     <div className="flex flex-col h-full">
@@ -93,8 +96,8 @@ export default function LogsPage() {
               type="text"
               className="input input-bordered input-sm w-full pl-9"
               placeholder="Search conversations…"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
             />
           </div>
           <button type="submit" className="btn btn-sm btn-primary">
@@ -141,7 +144,10 @@ export default function LogsPage() {
                 >
                   <div className="flex-1 min-w-0">
                     <div className="text-sm font-medium truncate">
-                      {entry.userMessage || '(assistant message)'}
+                      {entry.userMessage ||
+                        entry.assistantMessage ||
+                        entry.systems[0] ||
+                        '(system event)'}
                     </div>
                     {entry.assistantMessage && (
                       <div className="text-xs text-base-content/50 mt-1 truncate">
@@ -150,9 +156,9 @@ export default function LogsPage() {
                     )}
                   </div>
                   <div className="flex items-center gap-2 flex-shrink-0">
-                    {entry.toolName && (
+                    {entry.tools.length > 0 && (
                       <span className="badge badge-ghost badge-xs">
-                        {entry.toolName}
+                        {entry.tools.length} tool{entry.tools.length === 1 ? '' : 's'}
                       </span>
                     )}
                     <span className="text-xs text-base-content/40">
@@ -189,6 +195,24 @@ export default function LogsPage() {
                         </div>
                       </div>
                     )}
+                    {entry.tools.map((tool, index) => (
+                      <div key={`${tool.name}-${index}`}>
+                        <div className="text-xs font-medium text-base-content/50 mb-1">
+                          Tool: {tool.name || 'unknown'}
+                        </div>
+                        <div className="text-sm whitespace-pre-wrap font-mono">
+                          {tool.content}
+                        </div>
+                      </div>
+                    ))}
+                    {entry.systems.map((message, index) => (
+                      <div key={`system-${index}`}>
+                        <div className="text-xs font-medium text-base-content/50 mb-1">
+                          System
+                        </div>
+                        <div className="text-sm whitespace-pre-wrap">{message}</div>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>
