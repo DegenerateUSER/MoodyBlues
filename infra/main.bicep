@@ -15,6 +15,10 @@ param groqApiKey string
 param deepgramApiKey string
 @secure()
 param redisUrl string
+param registryServer string = 'ghcr.io'
+param registryUsername string
+@secure()
+param registryPassword string
 param otlpEndpoint string = ''
 
 resource logs 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
@@ -36,7 +40,7 @@ resource managedEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = {
       destination: 'log-analytics'
       logAnalyticsConfiguration: {
         customerId: logs.properties.customerId
-        sharedKey: listKeys(logs.id, logs.apiVersion).primarySharedKey
+        sharedKey: logs.listKeys().primarySharedKey
       }
     }
   }
@@ -51,7 +55,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
   properties: {
     managedEnvironmentId: managedEnvironment.id
     configuration: {
-      activeRevisionsMode: 'Single'
+      activeRevisionsMode: 'Multiple'
       ingress: {
         external: true
         allowInsecure: false
@@ -77,6 +81,17 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
         {
           name: 'redis-url'
           value: redisUrl
+        }
+        {
+          name: 'registry-password'
+          value: registryPassword
+        }
+      ]
+      registries: [
+        {
+          server: registryServer
+          username: registryUsername
+          passwordSecretRef: 'registry-password'
         }
       ]
     }
@@ -138,6 +153,12 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
                 path: '/livez'
                 port: 8000
                 scheme: 'HTTP'
+                httpHeaders: [
+                  {
+                    name: 'Host'
+                    value: 'localhost'
+                  }
+                ]
               }
               initialDelaySeconds: 10
               periodSeconds: 30
@@ -150,6 +171,12 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
                 path: '/readyz'
                 port: 8000
                 scheme: 'HTTP'
+                httpHeaders: [
+                  {
+                    name: 'Host'
+                    value: 'localhost'
+                  }
+                ]
               }
               initialDelaySeconds: 5
               periodSeconds: 10

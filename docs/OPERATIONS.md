@@ -5,10 +5,14 @@
 - Deploy an immutable image digest built once by CI.
 - Use Azure workload identity (`AZURE_AUTH_METHOD=default`); the image has no Azure CLI.
 - Store Groq, Deepgram, Supabase service-role, and Redis credentials in a secret manager.
+- Give Container Apps a read-only registry token (or make the GHCR package public); never
+  use a token with package-write or repository permissions at runtime.
 - Terminate TLS and enforce request-body limits at ingress.
 - Keep `/livez` for process liveness and `/readyz` for routing readiness.
 - Grant the runtime identity only the Azure roles/resource scopes represented in
   `tenants.azure_subscription_id` and `allowed_resource_groups`.
+- Include `localhost` and the public application hostname in `ALLOWED_HOSTS`; health probes
+  explicitly send `Host: localhost`.
 
 Production startup intentionally fails when required security configuration is absent or
 uses wildcard origins/hosts.

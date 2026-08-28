@@ -25,8 +25,7 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pytest --cov=backend --cov-branch --cov-report=term-missing
-      - run: uv export --frozen --no-dev --no-hashes -o /tmp/requirements.txt
-      - run: uv run pip-audit --requirement /tmp/requirements.txt
+      - run: uv run pip-audit --disable-pip --requirement requirements.lock
 
   frontend:
     runs-on: ubuntu-24.04

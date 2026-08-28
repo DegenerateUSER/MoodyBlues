@@ -55,6 +55,9 @@ stateful sample-rate conversion to exact 16 kHz, fixed 20 ms PCM frames, and VAD
 5. Copy `frontend/.env.example` to `frontend/.env` and configure only the public
    Supabase URL and publishable key.
 
+`SUPABASE_PUBLISHABLE_KEY` in the root `.env` is used only as a Docker frontend build
+argument; it is intentionally public. The service-role key is never passed to Vite.
+
 New users receive a personal tenant and `owner` membership through the schema trigger.
 Configure that tenant's Azure scope:
 
@@ -125,6 +128,7 @@ X-Tenant-ID: <tenant UUID>
 Main routes:
 
 - `GET /api/session`
+- `GET /api/tenant` (Azure scope is provisioned by platform operations)
 - `GET /api/voices`, `GET /api/tools`
 - `GET|PUT /api/settings`
 - `GET|POST /api/knowledge`, `DELETE /api/knowledge/{id}`
@@ -148,8 +152,7 @@ Binary client frames are 16 kHz signed little-endian PCM; binary server frames a
 uv run ruff check .
 uv run ruff format --check .
 uv run pytest --cov=backend --cov-branch
-uv export --frozen --no-dev --no-hashes -o /tmp/requirements.txt
-uv run pip-audit -r /tmp/requirements.txt
+uv run pip-audit --disable-pip -r requirements.lock
 
 cd frontend
 npm ci
@@ -172,6 +175,9 @@ The image is multi-stage, runs as a non-root user without Linux capabilities, co
 Node runtime or Azure CLI, serves the compiled React application, and supports a read-only
 root filesystem. Put TLS/WAF ingress in front of port 8000 and deploy immutable image
 digests. The application drains WebSockets during graceful shutdown.
+
+Compose intentionally uses `DefaultAzureCredential`; provide workload/service-principal
+environment credentials when it is run outside Azure.
 
 ## Operational notes
 
